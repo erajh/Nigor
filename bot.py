@@ -1,27 +1,11 @@
 import time, threading, requests, random
-
 TOKEN = "9235436467:AAFf-pj1GI0lDiSjtk1GktWex7PqBdZb6GA"
 CHAT_ID = "6139378752"
-
 TG = "https://telegram.org" + TOKEN
 YH = "https://yahoo.com"
 
-PAIRS = {
-    "EURUSD=X": "EUR/USD", "GBPUSD=X": "GBP/USD", "USDJPY=X": "USD/JPY",
-    "AUDUSD=X": "AUD/USD", "USDCAD=X": "USD/CAD", "USDCHF=X": "USD/CHF",
-    "NZDUSD=X": "NZD/USD", "EURGBP=X": "EUR/GBP", "EURJPY=X": "EUR/JPY",
-    "GBPJPY=X": "GBP/JPY", "AUDJPY=X": "AUD/JPY", "EURCAD=X": "EUR/CAD"
-}
-
-STRATS = {
-    "ALL": "🌐 Комплексный (Все)",
-    "LEVELS": "🧱 Уровни и Зеркалки",
-    "FIBO": "📐 Фибоначчи + Тренд",
-    "VPVR": "📊 Объемы (VPVR POC)",
-    "PA": "🕯 Price Action (Свечи)",
-    "DIV": "📉 Дивергенция RSI/MACD"
-}
-
+PAIRS = {"EURUSD=X": "EUR/USD", "GBPUSD=X": "GBP/USD", "USDJPY=X": "USD/JPY", "AUDUSD=X": "AUD/USD", "USDCAD=X": "USD/CAD", "USDCHF=X": "USD/CHF", "NZDUSD=X": "NZD/USD", "EURGBP=X": "EUR/GBP", "EURJPY=X": "EUR/JPY", "GBPJPY=X": "GBP/JPY", "AUDJPY=X": "AUD/JPY", "EURCAD=X": "EUR/CAD"}
+STRATS = {"ALL": "🌐 Комплексный (Все)", "LEVELS": "🧱 Уровни и Зеркалки", "FIBO": "📐 Фибоначчи + Тренд", "VPVR": "📊 Объемы (VPVR POC)", "PA": "🕯 Price Action (Свечи)", "DIV": "📉 Дивергенция RSI/MACD"}
 st = {"run": True, "soft": False, "mode": "ALL", "pairs": list(PAIRS.keys()), "exp": "AUTO", "price": "Загрузка...", "err": 0}
 seen = {}
 
@@ -112,8 +96,7 @@ def analyze(t, nm, man=False):
     o, h, l, c, v, tm = [], [], [], [], [], []
     for i in range(len(ts)):
         if q["close"][i] is not None:
-            o.append(q["open"][i]); h.append(q["high"][i]); l.append(q["low"][i]); c.append(q["close"][i])
-            v.append(vs[i] if vs[i] else 0); tm.append(ts[i])
+            o.append(q["open"][i]); h.append(q["high"][i]); l.append(q["low"][i]); c.append(q["close"][i]); v.append(vs[i] if vs[i] else 0); tm.append(ts[i])
     if len(c) < 210:
         return None, "мало"
     lp = fp(t, c[-1])
@@ -209,3 +192,6 @@ def scan():
         if st["run"]:
             for t in list(st["pairs"]):
                 try:
+                    s, _ = analyze(t, PAIRS[t], False)
+                    if s: send(s)
+                except Exception:
