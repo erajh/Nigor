@@ -295,3 +295,4 @@ def analyze_pair(t, name, manual=False):
         elif mode == "LEVELS":
             mode_ok = bool(hit_mirror or hit_sup)
         elif mode == "FIBO":
+
