@@ -3,26 +3,17 @@ import time, threading, requests, random
 TOKEN = "9235436467:AAFf-pj1GI0lDiSjtk1GktWex7PqBdZb6GA"
 CHAT_ID = "6139378752"
 
-P_HTTPS = "https" + "://"
-TG = P_HTTPS + "api." + "telegram.org/bot" + TOKEN
-YH = P_HTTPS + "query1.finance." + "yahoo.com" + "/v8/finance/chart/"
+TG = "https://telegram.org" + TOKEN
+YH = "https://yahoo.com"
 
 PAIRS = {
-    "EURUSD=X": "EUR/USD",
-    "GBPUSD=X": "GBP/USD",
-    "USDJPY=X": "USD/JPY",
-    "AUDUSD=X": "AUD/USD",
-    "USDCAD=X": "USD/CAD",
-    "USDCHF=X": "USD/CHF",
-    "NZDUSD=X": "NZD/USD",
-    "EURGBP=X": "EUR/GBP",
-    "EURJPY=X": "EUR/JPY",
-    "GBPJPY=X": "GBP/JPY",
-    "AUDJPY=X": "AUD/JPY",
-    "EURCAD=X": "EUR/CAD"
+    "EURUSD=X": "EUR/USD", "GBPUSD=X": "GBP/USD", "USDJPY=X": "USD/JPY",
+    "AUDUSD=X": "AUD/USD", "USDCAD=X": "USD/CAD", "USDCHF=X": "USD/CHF",
+    "NZDUSD=X": "NZD/USD", "EURGBP=X": "EUR/GBP", "EURJPY=X": "EUR/JPY",
+    "GBPJPY=X": "GBP/JPY", "AUDJPY=X": "AUD/JPY", "EURCAD=X": "EUR/CAD"
 }
 
-STRATEGIES = {
+STRATS = {
     "ALL": "🌐 Комплексный (Все)",
     "LEVELS": "🧱 Уровни и Зеркалки",
     "FIBO": "📐 Фибоначчи + Тренд",
@@ -31,267 +22,190 @@ STRATEGIES = {
     "DIV": "📉 Дивергенция RSI/MACD"
 }
 
-state = {
-    "run": True,
-    "soft": False,
-    "mode": "ALL",
-    "pairs": list(PAIRS.keys()),
-    "exp": "AUTO",
-    "last_price": "Загрузка...",
-    "errors": 0
-}
+st = {"run": True, "soft": False, "mode": "ALL", "pairs": list(PAIRS.keys()), "exp": "AUTO", "price": "Загрузка...", "err": 0}
 seen = {}
 
-def fmt_price(ticker, price):
-    return f"{price:.3f}" if "JPY" in ticker else f"{price:.5f}"
+def fp(t, p):
+    return f"{p:.3f}" if "JPY" in t else f"{p:.5f}"
 
 def tg(m, p):
     try:
         return requests.post(f"{TG}/{m}", json=p, timeout=8).json()
-    except Exception as e:
-        print("Ошибка связи с Telegram:", e)
+    except Exception:
         return {}
 
-def main_kb():
-    b_run = "⏸ Пауза" if state["run"] else "▶️ Старт"
-    b_flt = "🎛 Фильтр: Мягкий" if state["soft"] else "🎛 Фильтр: Строгий"
-    return {
-        "keyboard": [
-            [{"text": "🔍 Поиск сигналов"}, {"text": "🎯 Стратегия"}],
-            [{"text": b_flt}, {"text": b_run}],
-            [{"text": "💱 Пары"}, {"text": "⏳ Время"}],
-            [{"text": "📊 Статус"}, {"text": "🔄 Проверка цен"}]
-        ],
-        "resize_keyboard": True
-    }
+def kb_main():
+    r = "⏸ Пауза" if st["run"] else "▶️ Старт"
+    f = "🎛 Фильтр: Мягкий" if st["soft"] else "🎛 Фильтр: Строгий"
+    return {"keyboard": [[{"text": "🔍 Поиск сигналов"}, {"text": "🎯 Стратегия"}], [{"text": f}, {"text": r}], [{"text": "💱 Пары"}, {"text": "⏳ Время"}], [{"text": "📊 Статус"}, {"text": "🔄 Проверка цен"}]], "resize_keyboard": True}
 
-def send_menu(t):
-    tg("sendMessage", {"chat_id": CHAT_ID, "text": t, "parse_mode": "HTML", "reply_markup": main_kb()})
+def send(t):
+    tg("sendMessage", {"chat_id": CHAT_ID, "text": t, "parse_mode": "HTML", "reply_markup": kb_main()})
 
-def strat_kb():
-    return {
-        "inline_keyboard": [
-            [{"text": ("✅ " if state["mode"] == k else "") + v, "callback_data": f"m_{k}"}]
-            for k, v in STRATEGIES.items()
-        ]
-    }
+def kb_strat():
+    return {"inline_keyboard": [[{"text": ("✅ " if st["mode"] == k else "") + v, "callback_data": f"m_{k}"}] for k, v in STRATS.items()]}
 
-def pairs_kb():
-    items = list(PAIRS.items())
-    kb = []
-    for i in range(0, len(items), 2):
-        row = []
-        for k, v in items[i:i+2]:
-            row.append({"text": ("✅ " if k in state["pairs"] else "❌ ") + v, "callback_data": "p_" + k})
-        kb.append(row)
+def kb_pairs():
+    it = list(PAIRS.items())
+    kb = [[{"text": ("✅ " if k in st["pairs"] else "❌ ") + v, "callback_data": "p_" + k} for k, v in it[i:i+2]] for i in range(0, len(it), 2)]
     kb.append([{"text": "✅ Все пары", "callback_data": "p_ALL"}, {"text": "🗑 Сброс", "callback_data": "p_NONE"}])
     return {"inline_keyboard": kb}
 
-def exp_kb():
+def kb_exp():
     opts = [("AUTO", "🤖 Авто"), (1, "1 мин"), (2, "2 мин"), (3, "3 мин"), (5, "5 мин")]
-    return {"inline_keyboard": [[{"text": ("✅ " if state["exp"] == k else "") + v, "callback_data": f"e_{k}"}] for k, v in opts]}
+    return {"inline_keyboard": [[{"text": ("✅ " if st["exp"] == k else "") + v, "callback_data": f"e_{k}"}] for k, v in opts]}
 
-def ema(arr, p):
-    res, k = [arr[0]], 2 / (p + 1)
-    for x in arr[1:]:
-        res.append(x * k + res[-1] * (1 - k))
-    return res
+def ema(a, p):
+    r, k = [a[0]], 2 / (p + 1)
+    for x in a[1:]:
+        r.append(x * k + r[-1] * (1 - k))
+    return r
 
-def rsi_series(arr, p=9):
-    out = [50.0] * len(arr)
-    for idx in range(p + 1, len(arr) + 1):
-        sub = arr[idx - p - 1:idx]
-        g = [max(sub[i] - sub[i-1], 0) for i in range(1, len(sub))]
-        l = [max(sub[i-1] - sub[i], 0) for i in range(1, len(sub))]
-        ag, al = sum(g) / p, sum(l) / p
-        out[idx - 1] = 100.0 if al == 0 else 100 - (100 / (1 + ag / al))
+def rsi_arr(a, p=9):
+    out = [50.0] * len(a)
+    for i in range(p + 1, len(a) + 1):
+        s = a[i - p - 1:i]
+        g = sum(max(s[j] - s[j-1], 0) for j in range(1, len(s))) / p
+        l = sum(max(s[j-1] - s[j], 0) for j in range(1, len(s))) / p
+        out[i - 1] = 100.0 if l == 0 else 100 - (100 / (1 + g / l))
     return out
 
-def calc_vpvr_poc(h, l, c, v, bins=24):
+def vpvr(h, l, c, v):
     hi, lo = max(h), min(l)
     if hi == lo:
         return c[-1]
-    step = (hi - lo) / bins
-    vol_bins = [0.0] * bins
-    has_vol = sum(v) > 0
+    step = (hi - lo) / 24
+    vb = [0.0] * 24
+    hv = sum(v) > 0
     for i in range(len(c)):
-        idx = int((c[i] - lo) / step)
-        if idx >= bins:
-            idx = bins - 1
-        vol_bins[idx] += v[i] if has_vol else 1.0
-    max_idx = vol_bins.index(max(vol_bins))
-    return lo + step * (max_idx + 0.5)
+        idx = min(23, int((c[i] - lo) / step))
+        vb[idx] += v[i] if hv else 1.0
+    return lo + step * (vb.index(max(vb)) + 0.5)
 
-def find_strong_sr_and_mirrors(h, l, c, tol):
-    swings = []
+def levels(h, l, c, tol):
+    sw = []
     for i in range(4, len(c) - 4):
         if h[i] == max(h[i-4:i+5]):
-            swings.append(("R", h[i], i))
+            sw.append(("R", h[i]))
         if l[i] == min(l[i-4:i+5]):
-            swings.append(("S", l[i], i))
+            sw.append(("S", l[i]))
+    sup, res, mir = [], [], []
+    for _, lv in sw:
+        tc = [x for x in sw if abs(x[1] - lv) <= tol]
+        if len(tc) >= 2:
+            av = sum(x[1] for x in tc) / len(tc)
+            tp = set(x[0] for x in tc)
+            if "R" in tp and "S" in tp and not any(abs(av - m) <= tol for m in mir):
+                mir.append(av)
+            elif len(tc) >= 3:
+                if "S" in tp and not any(abs(av - s) <= tol for s in sup):
+                    sup.append(av)
+                if "R" in tp and not any(abs(av - r) <= tol for r in res):
+                    res.append(av)
+    return sup, res, mir
 
-    strong_sup = []
-    strong_res = []
-    mirrors = []
-
-    for _, lvl, _ in swings:
-        touches = [s for s in swings if abs(s[1] - lvl) <= tol]
-        if len(touches) >= 2:
-            avg_lvl = sum(t[1] for t in touches) / len(touches)
-            types = set(t[0] for t in touches)
-            if "R" in types and "S" in types:
-                if not any(abs(avg_lvl - m) <= tol for m in mirrors):
-                    mirrors.append(avg_lvl)
-            elif len(touches) >= 3:
-                if "S" in types and not any(abs(avg_lvl - s) <= tol for s in strong_sup):
-                    strong_sup.append(avg_lvl)
-                if "R" in types and not any(abs(avg_lvl - r) <= tol for r in strong_res):
-                    strong_res.append(avg_lvl)
-
-    return strong_sup, strong_res, mirrors
-
-def check_price_action(o, h, l, c):
-    body = abs(c[-2] - o[-2])
-    full = h[-2] - l[-2]
-    if full == 0:
-        return None
-    upper_wick = h[-2] - max(o[-2], c[-2])
-    lower_wick = min(o[-2], c[-2]) - l[-2]
-    prev_body = abs(c[-3] - o[-3])
-
-    if lower_wick > body * 2.0 and upper_wick < body * 0.6 and c[-2] >= o[-2]:
-        return ("BUY", "Пин-бар (бычий откуп)")
-    if c[-3] < o[-3] and c[-2] > o[-2] and c[-2] > o[-3] and o[-2] <= c[-3] and body > prev_body:
-        return ("BUY", "Бычье поглощение")
-
-    if upper_wick > body * 2.0 and lower_wick < body * 0.6 and c[-2] <= o[-2]:
-        return ("SELL", "Пин-бар (медвежий отбой)")
-    if c[-3] > o[-3] and c[-2] < o[-2] and c[-2] < o[-3] and o[-2] >= c[-3] and body > prev_body:
-        return ("SELL", "Медвежье поглощение")
-
-    return None
-
-def check_divergence(h, l, r_arr, m_arr):
-    l1, l2 = min(l[-22:-11]), min(l[-11:-1])
-    r_l1, r_l2 = min(r_arr[-22:-11]), min(r_arr[-11:-1])
-    m_l1, m_l2 = min(m_arr[-22:-11]), min(m_arr[-11:-1])
-
-    if l2 < l1 and (r_l2 > r_l1 + 2.0 or m_l2 > m_l1):
-        return "BUY"
-
-    h1, h2 = max(h[-22:-11]), max(h[-11:-1])
-    r_h1, r_h2 = max(r_arr[-22:-11]), max(r_arr[-11:-1])
-    m_h1, m_h2 = max(m_arr[-22:-11]), max(m_arr[-11:-1])
-
-    if h2 > h1 and (r_h2 < r_h1 - 2.0 or m_h2 < m_h1):
-        return "SELL"
-
-    return None
-
-def get_strength_label(score):
-    if score >= 6:
-        return "🔥 СИЛЬНЫЙ"
-    elif score >= 4:
-        return "🟠 СРЕДНИЙ"
-    else:
-        return "🟡 СЛАБЫЙ"
-
-def analyze_pair(t, name, manual=False):
-    url = f"{YH}{t}?interval=1m&range=1d&_={random.randint(100000, 999999)}"
-    r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8).json()
+def analyze(t, nm, man=False):
+    r = requests.get(f"{YH}{t}?interval=1m&range=1d&_={random.randint(100000,999999)}", headers={"User-Agent": "Mozilla/5.0"}, timeout=8).json()
     res = r["chart"]["result"][0]
     ts, q = res["timestamp"], res["indicators"]["quote"][0]
-    vols = q.get("volume", [0] * len(ts))
-
+    vs = q.get("volume", [0] * len(ts))
     o, h, l, c, v, tm = [], [], [], [], [], []
     for i in range(len(ts)):
         if q["close"][i] is not None:
-            o.append(q["open"][i])
-            h.append(q["high"][i])
-            l.append(q["low"][i])
-            c.append(q["close"][i])
-            v.append(vols[i] if vols[i] is not None else 0)
-            tm.append(ts[i])
-
+            o.append(q["open"][i]); h.append(q["high"][i]); l.append(q["low"][i]); c.append(q["close"][i])
+            v.append(vs[i] if vs[i] else 0); tm.append(ts[i])
     if len(c) < 210:
-        return None, "мало данных"
-
-    live_p = fmt_price(t, c[-1])
-    state["last_price"] = f"{name}: {live_p}"
-    state["errors"] = 0
-
-    e50 = ema(c, 50)
-    e200 = ema(c, 200)
-
+        return None, "мало"
+    lp = fp(t, c[-1])
+    st["price"] = f"{nm}: {lp}"
+    st["err"] = 0
+    e50, e200 = ema(c, 50), ema(c, 200)
     trs = [max(h[i]-l[i], abs(h[i]-c[i-1]), abs(l[i]-c[i-1])) for i in range(1, len(c))]
-    atr14 = sum(trs[-14:]) / 14
-    atr30 = sum(trs[-30:]) / 30
-
-    ema_spread = abs(e50[-2] - e200[-2])
-    ema50_slope = abs(e50[-2] - e50[-12])
-    is_uptrend = e50[-2] > e200[-2] and c[-2] > e200[-2] and (e50[-2] > e50[-10])
-    is_downtrend = e50[-2] < e200[-2] and c[-2] < e200[-2] and (e50[-2] < e50[-10])
-
-    if ema_spread < atr14 * 0.55 or ema50_slope < atr14 * 0.2 or (not is_uptrend and not is_downtrend):
+    a14, a30 = sum(trs[-14:]) / 14, sum(trs[-30:]) / 30
+    up = e50[-2] > e200[-2] and c[-2] > e200[-2] and e50[-2] > e50[-10]
+    dn = e50[-2] < e200[-2] and c[-2] < e200[-2] and e50[-2] < e50[-10]
+    if abs(e50[-2] - e200[-2]) < a14 * 0.55 or abs(e50[-2] - e50[-12]) < a14 * 0.2 or (not up and not dn):
         return None, "флет"
-
-    hs, ls = h[-60:-1], l[-60:-1]
-    hi, lo = max(hs), min(ls)
+    hi, lo = max(h[-60:-1]), min(l[-60:-1])
     rng = hi - lo
     if rng == 0:
         return None, "флет"
-
-    f38u, f50u, f61u = hi - rng * 0.382, hi - rng * 0.5, hi - rng * 0.618
-    f38d, f50d, f61d = lo + rng * 0.382, lo + rng * 0.5, lo + rng * 0.618
-
-    tol = atr14 * 0.5
-    strong_sup, strong_res, mirrors = find_strong_sr_and_mirrors(h[-180:-1], l[-180:-1], c[-180:-1], tol)
-    poc = calc_vpvr_poc(h[-120:-1], l[-120:-1], c[-120:-1], v[-120:-1])
-
-    ef, es = ema(c, 8), ema(c, 17)
-    ml = [f - s for f, s in zip(ef, es)]
+    tol = a14 * 0.5
+    sup, res_l, mir = levels(h[-180:-1], l[-180:-1], c[-180:-1], tol)
+    poc = vpvr(h[-120:-1], l[-120:-1], c[-120:-1], v[-120:-1])
+    ml = [f - s for f, s in zip(ema(c, 8), ema(c, 17))]
     sl = ema(ml, 6)
-    r_arr = rsi_series(c, 9)
-    rv = r_arr[-2]
-
-    div = check_divergence(h, l, r_arr, ml)
-    pa = check_price_action(o, h, l, c)
-
+    ra = rsi_arr(c, 9)
+    rv = ra[-2]
     cc, co, ch, cl, ct = c[-2], o[-2], h[-2], l[-2], tm[-2]
-    mcu = ml[-3] <= sl[-3] and ml[-2] > sl[-2]
-    mcd = ml[-3] >= sl[-3] and ml[-2] < sl[-2]
+    bd, fl = abs(cc - co), ch - cl
+    uw, lw = ch - max(co, cc), min(co, cc) - cl
+    pa_b = fl > 0 and ((lw > bd * 2 and uw < bd * 0.6 and cc >= co) or (c[-3] < o[-3] and cc > co and cc > o[-3] and co <= c[-3]))
+    pa_s = fl > 0 and ((uw > bd * 2 and lw < bd * 0.6 and cc <= co) or (c[-3] > o[-3] and cc < co and cc < o[-3] and co >= c[-3]))
+    div_b = min(l[-11:-1]) < min(l[-22:-11]) and (min(ra[-11:-1]) > min(ra[-22:-11]) + 2 or min(ml[-11:-1]) > min(ml[-22:-11]))
+    div_s = max(h[-11:-1]) > max(h[-22:-11]) and (max(ra[-11:-1]) < max(ra[-22:-11]) - 2 or max(ml[-11:-1]) < max(ml[-22:-11]))
+    mcu = ml[-3] <= sl[-3] and ml[-2] > sl[-2] and rv < 65
+    mcd = ml[-3] >= sl[-3] and ml[-2] < sl[-2] and rv > 35
+    sc, rs, dr, md, ln = 0, [], None, st["mode"], ""
+    if up:
+        fb = cl <= hi - rng * 0.382 + tol and cc >= hi - rng * 0.618 - tol
+        hm = next((m for m in mir if abs(cl - m) <= tol), None)
+        hs = next((s for s in sup if abs(cl - s) <= tol), None)
+        pc = abs(cl - poc) <= tol or abs(cc - poc) <= tol
+        if hm: sc += 2; rs.append(f"Зеркальный уровень ({fp(t, hm)})"); ln = fp(t, hm)
+        if hs: sc += 2; rs.append(f"Сильная поддержка ({fp(t, hs)})"); ln = fp(t, hs)
+        if fb: sc += 1; rs.append("Зона Фибо (38.2–61.8%)")
+        if pc: sc += 1; rs.append(f"Объем VPVR POC ({fp(t, poc)})")
+        if pa_b: sc += 2; rs.append("Свечной паттерн Price Action")
+        if div_b: sc += 2; rs.append("Бычья дивергенция RSI/MACD")
+        if mcu: sc += 1; rs.append("Разворот MACD + RSI")
+        ok = (sc >= (2 if st["soft"] else 4)) if md == "ALL" else (bool(hm or hs) if md == "LEVELS" else (fb if md == "FIBO" else (pc if md == "VPVR" else (pa_b if md == "PA" else div_b))))
+        if ok and cc >= co: dr = "BUY"
+    elif dn:
+        fb = ch >= lo + rng * 0.382 - tol and cc <= lo + rng * 0.618 + tol
+        hm = next((m for m in mir if abs(ch - m) <= tol), None)
+        hr = next((r for r in res_l if abs(ch - r) <= tol), None)
+        pc = abs(ch - poc) <= tol or abs(cc - poc) <= tol
+        if hm: sc += 2; rs.append(f"Зеркальный уровень ({fp(t, hm)})"); ln = fp(t, hm)
+        if hr: sc += 2; rs.append(f"Сильное сопротивление ({fp(t, hr)})"); ln = fp(t, hr)
+        if fb: sc += 1; rs.append("Зона Фибо (38.2–61.8%)")
+        if pc: sc += 1; rs.append(f"Объем VPVR POC ({fp(t, poc)})")
+        if pa_s: sc += 2; rs.append("Свечной паттерн Price Action")
+        if div_s: sc += 2; rs.append("Медвежья дивергенция RSI/MACD")
+        if mcd: sc += 1; rs.append("Разворот MACD + RSI")
+        ok = (sc >= (2 if st["soft"] else 4)) if md == "ALL" else (bool(hm or hr) if md == "LEVELS" else (fb if md == "FIBO" else (pc if md == "VPVR" else (pa_s if md == "PA" else div_s))))
+        if ok and cc <= co: dr = "SELL"
+    if not dr:
+        return None, "нет"
+    mt = "Мягкий" if st["soft"] else "Строгий"
+    k = f"{t}_{ct}_{md}_{mt}"
+    if not man and k in seen:
+        return None, "был"
+    seen[k] = True
+    ex = (2 if a14 > a30 * 1.25 else (5 if a14 < a30 * 0.8 else 3)) if st["exp"] == "AUTO" else st["exp"]
+    sg = "🔥 СИЛЬНЫЙ" if sc >= 6 else ("🟠 СРЕДНИЙ" if sc >= 4 else "🟡 СЛАБЫЙ")
+    ll = f"🧱 <b>Уровень:</b> {ln}\n" if ln else ""
+    r_txt = "\n".join(f" • {x}" for x in rs) if rs else " • По выбранному параметру"
+    return f"🎯 <b>СИГНАЛ POCKET OPTION</b>\n⚡ <b>Сила:</b> {sg} ({sc} б.)\n\n💱 <b>Пара:</b> {nm}\n📈 <b>Сделка:</b> {'🟢 ВВЕРХ (CALL)' if dr == 'BUY' else '🔴 ВНИЗ (PUT)'}\n⏳ <b>Время:</b> {ex} мин.\n💰 <b>Цена:</b> {lp}\n{ll}📊 <b>Тренд:</b> {'Восходящий' if dr == 'BUY' else 'Нисходящий'} (EMA 50/200)\n🔎 <b>Режим:</b> {STRATS[md]} ({mt})\n✅ <b>Факторы:</b>\n{r_txt}", "ok"
 
-    reasons = []
-    score = 0
-    direction = None
-    mode = state["mode"]
-    lvl_note = ""
+def manual():
+    if not st["pairs"]:
+        send("⚠️ <b>Выберите пары в меню «💱 Пары»!</b>"); return
+    send(f"🔎 <b>Ищу сигналы ({STRATS[st['mode']]})...</b>")
+    f, fl = 0, []
+    for t in list(st["pairs"]):
+        try:
+            s, status = analyze(t, PAIRS[t], True)
+            if s: send(s); f += 1
+            elif status == "флет": fl.append(PAIRS[t])
+        except Exception:
+            st["err"] += 1
+    if f == 0:
+        fi = f"\n💤 <b>Во флете:</b> {', '.join(fl)}" if fl else ""
+        send(f"📭 <b>Сигналов сейчас нет.</b>{fi}\n💡 Попробуйте <b>«🎛 Фильтр: Мягкий»</b>.\nЦена: <code>{st['price']}</code>")
 
-    if is_uptrend:
-        in_fibo = (cl <= f38u + tol and cc >= f61u - tol)
-        hit_mirror = next((m for m in mirrors if abs(cl - m) <= tol), None)
-        hit_sup = next((s for s in strong_sup if abs(cl - s) <= tol), None)
-        near_poc = abs(cl - poc) <= tol or abs(cc - poc) <= tol
-
-        if hit_mirror:
-            score += 2; reasons.append(f"Зеркальный уровень ({fmt_price(t, hit_mirror)})"); lvl_note = fmt_price(t, hit_mirror)
-        if hit_sup:
-            score += 2; reasons.append(f"Сильная поддержка ({fmt_price(t, hit_sup)})"); lvl_note = fmt_price(t, hit_sup)
-        if in_fibo:
-            score += 1; reasons.append("Зона Фибоначчи (38.2–61.8%)")
-        if near_poc:
-            score += 1; reasons.append(f"Объем VPVR POC ({fmt_price(t, poc)})")
-        if pa and pa[0] == "BUY":
-            score += 2; reasons.append(pa[1])
-        if div == "BUY":
-            score += 2; reasons.append("Бычья дивергенция RSI/MACD")
-        if mcu and rv < 65:
-            score += 1; reasons.append("Разворот MACD + RSI")
-
-        mode_ok = False
-        if mode == "ALL":
-            min_s = 2 if state["soft"] else 4
-            mode_ok = (score >= min_s)
-        elif mode == "LEVELS":
-            mode_ok = bool(hit_mirror or hit_sup)
-        elif mode == "FIBO":
+def scan():
+    while True:
+        if st["run"]:
+            for t in list(st["pairs"]):
+                try:
