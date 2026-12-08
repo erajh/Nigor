@@ -1,13 +1,13 @@
 import os
-импорт json
-время импорта
-импортировать математику
-импорт потоков
-импорт запросов
+import json
+import time
+import math
+import threading
+import requests
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
-# ================= НАСТРОЙКИ ================
+# ================= НАСТРОЙКИ =================
 TOKEN = os.getenv("BOT_TOKEN", "9235436467:AAEyLt-Qi9thEovsL0NG2KfBVoIW-b1ZBJc")
 CHAT_ID = os.getenv("CHAT_ID", "6139378752")
 
@@ -27,8 +27,8 @@ PAIRS = {
 
 STRATS = {
     "ALL": "🌐 Все стратегии (Комплекс)",
-    "ТРЕНД": "📈 По тренду (EMA+ADX+M5)",
-    "REVERSAL": "🔄 Разворот от уровней (BB+RSI+Stoch)",
+    "TREND": "📈 По тренду (EMA + ADX + M5)",
+    "REVERSAL": "🔄 Разворот от уровней (BB + RSI + Stoch)",
     "BREAKOUT": "🚀 Пробой импульсом (ATR + Объём)",
 }
 
@@ -39,8 +39,8 @@ st = {
     "mode": "ALL",
     "soft": False,
     "exp": "AUTO",
-    "пары": ["EURUSD=X", "GBPUSD=X", "USDJPY=X", "EURJPY=X"],
-    "цена": "—",
+    "pairs": ["EURUSD=X", "GBPUSD=X", "USDJPY=X", "EURJPY=X"],
+    "price": "—",
     "err": 0,
 }
 
@@ -48,47 +48,47 @@ active_trades = {}
 
 def default_stats():
     return {
-        "побеждает": {},
-        "потери": {},
+        "wins": {},
+        "losses": {},
         "crit": {},
-        "комбо": {},
+        "combos": {},
         "param_profiles": {},
-        "история": [],
-        "ведра": {
+        "history": [],
+        "buckets": {
             "score": {},
             "adx": {},
             "rsi": {},
             "session": {},
             "exp": {},
-            "пара": {},
+            "pair": {},
         },
-        "заблокировано": {
+        "blocked": {
             "ADX Флет": 0,
-            "Против М5": 0,
+            "Против M5": 0,
             "Слабый балл": 0,
             "Низкий ATR": 0,
         },
     }
 
 def load_stats():
-    если os.path.exists(STATS_FILE):
-        попробуйте:
+    if os.path.exists(STATS_FILE):
+        try:
             with open(STATS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 base = default_stats()
                 base.update(data)
-                базовый возврат
-        кроме исключения:
-            пароль
+                return base
+        except Exception:
+            pass
     return default_stats()
 
 stats = load_stats()
 
 def save_stats():
-    попробуйте:
+    try:
         with open(STATS_FILE, "w", encoding="utf-8") as f:
             json.dump(stats, f, ensure_ascii=False, indent=2)
-    за исключением исключения как e:
+    except Exception as e:
         print(f"[Ошибка сохранения статистики]: {e}")
 
 # ================= TELEGRAM API =================
@@ -96,27 +96,27 @@ def main_kb():
     run_btn = "⏸ Пауза" if st["run"] else "▶️ Старт"
     flt_btn = "🎛 Фильтр: Мягкий" if st["soft"] else "🎛 Фильтр: Строгий"
     return {
-        "клавиатура": [
+        "keyboard": [
             [{"text": "🔍 Поиск сигналов"}, {"text": run_btn}],
             [{"text": "🎯 Стратегия"}, {"text": flt_btn}],
             [{"text": "💱 Пары"}, {"text": "⏳ Время"}],
-            [{"text": "🧱 Карта уровней"}, {"text": "⏳ Активные транзакции"}],
-            [{"text": "📈 Статистика и Отчет"}, {"text": "🏆 Топ связок и параметров"}],
-            [{"text": "🧠 Умный аудит и индикатор"}, {"text": "📊 Статус"}],
+            [{"text": "🧱 Карта уровней"}, {"text": "⏳ Активные сделки"}],
+            [{"text": "📈 Статистика и Отчет"}, {"text": "🏆 Топ связки и параметры"}],
+            [{"text": "🧠 Умный аудит и комбинации"}, {"text": "📊 Статус"}],
             [{"text": "🔄 Проверка цен"}, {"text": "🗑 Сброс статистики"}],
         ],
         "resize_keyboard": True,
     }
 
 def kb_strat():
-    строки = []
+    rows = []
     for k, label in STRATS.items():
-        mark = "✅ " if st["mod"] == k else ""
+        mark = "✅ " if st["mode"] == k else ""
         rows.append([{"text": f"{mark}{label}", "callback_data": f"m_{k}"}])
     return {"inline_keyboard": rows}
 
 def kb_pairs():
-    строки = []
+    rows = []
     keys = list(PAIRS.keys())
     for i in range(0, len(keys), 2):
         row = []
@@ -125,63 +125,63 @@ def kb_pairs():
             row.append({"text": f"{mark}{PAIRS[k]}", "callback_data": f"p_{k}"})
         rows.append(row)
     rows.append([
-        {"text": " ✅ Выбрать все", "callback_data": "p_ALL"},
+        {"text": "✅ Выбрать все", "callback_data": "p_ALL"},
         {"text": "❌ Снять все", "callback_data": "p_NONE"},
     ])
     return {"inline_keyboard": rows}
 
 def kb_exp():
-    opts = [("АВТО", "🤖 Авто (2–5 мин)"), (1, "1 мин"), (2, "2 мин"), (3, "3 мин"), (5, "5 мин")]
-    строки = []
+    opts = [("AUTO", "🤖 Авто (2–5 мин)"), (1, "1 мин"), (2, "2 мин"), (3, "3 мин"), (5, "5 мин")]
+    rows = []
     for val, lbl in opts:
         mark = "✅ " if st["exp"] == val else ""
         rows.append([{"text": f"{mark}{lbl}", "callback_data": f"e_{val}"}])
     return {"inline_keyboard": rows}
 
 def tg(method, payload):
-    попробуйте:
+    try:
         r = requests.post(f"{TG}/{method}", json=payload, timeout=12)
         return r.json()
-    за исключением исключения как e:
-        print(f"[Ошибка API TG {метод}]: {e}")
+    except Exception as e:
+        print(f"[TG API Error {method}]: {e}")
         return {}
 
 def send(text, inline=None):
     payload = {
         "chat_id": CHAT_ID,
-        "текст": текст,
+        "text": text,
         "reply_markup": inline if inline else main_kb(),
     }
     return tg("sendMessage", payload)
 
 def send_long(text):
     chunk_size = 3800
-    если len(text) <= chunk_size:
+    if len(text) <= chunk_size:
         send(text)
         return
     lines = text.split("\n")
     buf = ""
-    для строк в строках:
-        если len(buf) + len(line) + 1 > chunk_size:
+    for line in lines:
+        if len(buf) + len(line) + 1 > chunk_size:
             send(buf)
             buf = line
-        иначе:
+        else:
             buf = f"{buf}\n{line}" if buf else line
-    если buf:
+    if buf:
         send(buf)
 
-# ================= СЕССИИ И YAHOO FINANCE ================
+# ================= СЕССИИ И YAHOO FINANCE =================
 def get_session_info():
     now_utc = datetime.now(timezone.utc)
     h = now_utc.hour
-    если 7 <= h < 12:
-        возврат "Европа (Утро)", 3, "Высокая ликвидность"
+    if 7 <= h < 12:
+        return "Европа (Утро)", 3, "Высокая ликвидность"
     elif 12 <= h < 16:
         return "Европа + США (Пересечение)", 2, "Максимальная волатильность"
     elif 16 <= h < 21:
-        возвращение "Америка (Вечер)", 3, "Трендовое движение"
-    иначе:
-        возврат «Азия / Тихоокеанская», 4, «Спокойный рынок»
+        return "Америка (Вечер)", 3, "Трендовое движение"
+    else:
+        return "Азия / Тихоокеанская", 4, "Спокойный рынок"
 
 def fetch_candles(symbol, interval="1m", outputsize=60):
     rng = "1d" if interval == "1m" else "5d"
@@ -189,21 +189,21 @@ def fetch_candles(symbol, interval="1m", outputsize=60):
     params = {"interval": interval, "range": rng}
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     r = requests.get(url, params=params, headers=headers, timeout=10).json()
-    результат = r.get("chart", {}).get("result")
-    Если результат не найден:
-        поднять ValueError("Чистые данные от Yahoo Finance")
+    result = r.get("chart", {}).get("result")
+    if not result:
+        raise ValueError("Нет данных от Yahoo Finance")
     data = result[0]
     timestamps = data.get("timestamp", [])
     quote = data.get("indicators", {}).get("quote", [{}])[0]
     opens = quote.get("open", [])
     highs = quote.get("high", [])
-    низкие значения = quote.get("низкое значение", [])
+    lows = quote.get("low", [])
     closes = quote.get("close", [])
 
-    свечи = []
+    candles = []
     for i in range(len(timestamps)):
-        если opens[i] равно None или highs[i] равно None или lows[i] равно None или closes[i] равно None:
-            продолжить
+        if opens[i] is None or highs[i] is None or lows[i] is None or closes[i] is None:
+            continue
         candles.append({
             "datetime": datetime.fromtimestamp(timestamps[i], tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
             "o": round(float(opens[i]), 5),
@@ -211,58 +211,58 @@ def fetch_candles(symbol, interval="1m", outputsize=60):
             "l": round(float(lows[i]), 5),
             "c": round(float(closes[i]), 5),
         })
-    если len(candles) < 20:
-        поднять ValueError("Недостаточно свечей (рынок закрыт)")
+    if len(candles) < 20:
+        raise ValueError("Недостаточно свечей (рынок закрыт)")
     return candles[-outputsize:]
 
-# ================= ИНДИКАТОРЫ ================
+# ================= ИНДИКАТОРЫ =================
 def calc_ema(closes, period):
-    если len(closes) < period:
+    if len(closes) < period:
         return closes[-1]
-    k = 2 / (период + 1)
-    ema = сумма(closes[:period]) / период
-    цена в закрывающихся [период:]:
-        ema = цена * k + ema * (1 - k)
+    k = 2 / (period + 1)
+    ema = sum(closes[:period]) / period
+    for price in closes[period:]:
+        ema = price * k + ema * (1 - k)
     return ema
 
 def calc_rsi(closes, period=14):
-    если len(closes) <= period:
+    if len(closes) <= period:
         return 50.0
-    Прибыль, убытки = [], []
+    gains, losses = [], []
     for i in range(1, len(closes)):
         diff = closes[i] - closes[i - 1]
         gains.append(max(0.0, diff))
         losses.append(max(0.0, -diff))
     avg_gain = sum(gains[-period:]) / period
     avg_loss = sum(losses[-period:]) / period
-    если avg_loss == 0:
+    if avg_loss == 0:
         return 100.0
     rs = avg_gain / avg_loss
     return round(100.0 - (100.0 / (1.0 + rs)), 1)
 
 def calc_stoch(candles, k_period=14):
-    если len(candles) < k_period:
+    if len(candles) < k_period:
         return 50.0
     sub = candles[-k_period:]
     low_min = min(x["l"] for x in sub)
     high_max = max(x["h"] for x in sub)
-    если high_max == low_min:
+    if high_max == low_min:
         return 50.0
     close_last = sub[-1]["c"]
     return round(((close_last - low_min) / (high_max - low_min)) * 100.0, 1)
 
 def calc_bb(closes, period=20, mult=2.0):
-    если len(closes) < period:
+    if len(closes) < period:
         p = closes[-1]
-        возвращать p, p, p
+        return p, p, p
     sub = closes[-period:]
-    середина = сумма(поды) / период
-    дисперсия = сумма((x - середина) ** 2 для x в подынтегральном выражении) / период
+    mid = sum(sub) / period
+    variance = sum((x - mid) ** 2 for x in sub) / period
     std = math.sqrt(variance)
     return mid + mult * std, mid, mid - mult * std
 
 def calc_atr(candles, period=14):
-    если len(candles) <= period:
+    if len(candles) <= period:
         return 0.0001
     trs = []
     for i in range(1, len(candles)):
@@ -271,40 +271,40 @@ def calc_atr(candles, period=14):
     return sum(trs[-period:]) / period
 
 def calc_adx(candles, period=14):
-    если len(candles) < period * 2:
+    if len(candles) < period * 2:
         return 22.0
     plus_dm, minus_dm, tr_list = [], [], []
     for i in range(1, len(candles)):
         up = candles[i]["h"] - candles[i - 1]["h"]
-        вниз = candles[i - 1]["l"] - candles[i]["l"]
+        down = candles[i - 1]["l"] - candles[i]["l"]
         plus_dm.append(up if (up > down and up > 0) else 0.0)
         minus_dm.append(down if (down > up and down > 0) else 0.0)
         h, l, pc = candles[i]["h"], candles[i]["l"], candles[i - 1]["c"]
         tr_list.append(max(h - l, abs(h - pc), abs(l - pc)))
     tr_s = sum(tr_list[-period:])
-    если tr_s == 0:
+    if tr_s == 0:
         return 15.0
-    p_di = 100,0 * (сумма(plus_dm[-период:]) / tr_s)
-    m_di = 100,0 * (сумма(минус_dm[-период:]) / tr_s)
+    p_di = 100.0 * (sum(plus_dm[-period:]) / tr_s)
+    m_di = 100.0 * (sum(minus_dm[-period:]) / tr_s)
     denom = p_di + m_di
-    если знаменатель == 0:
+    if denom == 0:
         return 15.0
-    dx = 100,0 * abs(p_di - m_di) / номинал
+    dx = 100.0 * abs(p_di - m_di) / denom
     return round(dx, 1)
 
 def pip_multiplier(pair):
-    Возвращает 100, если "JPY" присутствует в паре, иначе 10000
+    return 100 if "JPY" in pair else 10000
 
-# ================= АНАЛИЗ И СИГНАЛЫ ================
+# ================= АНАЛИЗ И СИГНАЛЫ =================
 def analyze(ticker, name, manual_call=False):
     c1 = fetch_candles(ticker, "1m", 60)
     c5 = fetch_candles(ticker, "5m", 30)
 
     closes1 = [x["c"] for x in c1]
     closes5 = [x["c"] for x in c5]
-    цена = closes1[-1]
+    price = closes1[-1]
 
-    с замком:
+    with lock:
         st["price"] = f"{name}: {price}"
 
     ema9 = calc_ema(closes1, 9)
@@ -323,11 +323,11 @@ def analyze(ticker, name, manual_call=False):
     mult = pip_multiplier(name)
     atr_pips = round(atr * mult, 2)
 
-    если adx < 19.0 или atr_pips < 0.4:
-        с замком:
-            если adx < 19.0:
+    if adx < 19.0 or atr_pips < 0.4:
+        with lock:
+            if adx < 19.0:
                 stats["blocked"]["ADX Флет"] += 1
-            иначе:
+            else:
                 stats["blocked"]["Низкий ATR"] += 1
         return None, "флет"
 
@@ -335,50 +335,50 @@ def analyze(ticker, name, manual_call=False):
     call_crits, put_crits = [], []
     mode = st["mode"]
 
-    если режим включен ("ВСЕ", "ТРЕНД"):
-        если ema9 > ema21 > ema50:
+    if mode in ("ALL", "TREND"):
+        if ema9 > ema21 > ema50:
             call_score += 2
             call_crits.append("EMA Веер UP")
         elif ema9 < ema21 < ema50:
             put_score += 2
             put_crits.append("EMA Веер DOWN")
 
-        если m5_trend == "UP":
+        if m5_trend == "UP":
             call_score += 1
             call_crits.append("Тренд M5 UP")
-        иначе:
+        else:
             put_score += 1
             put_crits.append("Тренд M5 DOWN")
 
-        если adx >= 25:
-            если ema9 > ema21:
+        if adx >= 25:
+            if ema9 > ema21:
                 call_score += 1
                 call_crits.append("Сильный ADX>25")
-            иначе:
+            else:
                 put_score += 1
                 put_crits.append("Сильный ADX>25")
 
-    если режим в ("ВСЕ", "ОБРАЩЕНИЕ"):
-        если цена <= bb_low и rsi <= 32:
+    if mode in ("ALL", "REVERSAL"):
+        if price <= bb_low and rsi <= 32:
             call_score += 2
             call_crits.append("BB Нижняя + RSI<32")
         elif price >= bb_up and rsi >= 68:
             put_score += 2
-            put_crits.append("BB Верх + RSI>68")
+            put_crits.append("BB Верхняя + RSI>68")
 
-        если stoch <= 20 и rsi < 40:
+        if stoch <= 20 and rsi < 40:
             call_score += 1
-            call_crits.append("Стох Перепродан")
-        Элиф Стох >= 80 и RSI > 60:
+            call_crits.append("Stoch Перепродан")
+        elif stoch >= 80 and rsi > 60:
             put_score += 1
             put_crits.append("Stoch Перекуплен")
 
-    если режим включен ("ALL", "BREAKOUT"):
+    if mode in ("ALL", "BREAKOUT"):
         last_c = c1[-1]
         prev_c = c1[-2]
         body = abs(last_c["c"] - last_c["o"])
-        если body > atr * 1.15:
-            если last_c["c"] > last_c["o"] и last_c["c"] > prev_c["h"]:
+        if body > atr * 1.15:
+            if last_c["c"] > last_c["o"] and last_c["c"] > prev_c["h"]:
                 call_score += 2
                 call_crits.append("Импульс пробоя UP")
             elif last_c["c"] < last_c["o"] and last_c["c"] < prev_c["l"]:
@@ -386,29 +386,29 @@ def analyze(ticker, name, manual_call=False):
                 put_crits.append("Импульс пробоя DOWN")
 
     direction = None
-    оценка = 0
+    score = 0
     crits = []
 
-    если call_score > put_score:
-        направление = "ЗВОНОК ⬆️"
+    if call_score > put_score:
+        direction = "CALL ⬆️"
         score = call_score
         crits = call_crits
         if not st["soft"] and m5_trend == "DOWN" and mode == "TREND":
-            с замком:
+            with lock:
                 stats["blocked"]["Против M5"] += 1
-            return None, "местный_м5"
+            return None, "против_m5"
     elif put_score > call_score:
-        направление = "ПУСТИТЬ ⬇️"
+        direction = "PUT ⬇️"
         score = put_score
         crits = put_crits
         if not st["soft"] and m5_trend == "UP" and mode == "TREND":
-            с замком:
+            with lock:
                 stats["blocked"]["Против M5"] += 1
-            return None, "местный_м5"
+            return None, "против_m5"
 
     min_req = 2 if st["soft"] else 4
-    если направление или оценка не < min_req:
-        с замком:
+    if not direction or score < min_req:
+        with lock:
             stats["blocked"]["Слабый балл"] += 1
         return None, "слабый"
 
@@ -416,13 +416,13 @@ def analyze(ticker, name, manual_call=False):
     exp_min = auto_exp if st["exp"] == "AUTO" else int(st["exp"])
 
     pack = {
-        "тикер": тикер,
+        "ticker": ticker,
         "name": name,
-        "dir": направление,
+        "dir": direction,
         "entry": price,
         "exp_min": exp_min,
         "crits": crits,
-        "мета": {
+        "meta": {
             "score": score,
             "adx": adx,
             "rsi": rsi,
@@ -432,11 +432,11 @@ def analyze(ticker, name, manual_call=False):
             "session": sess_name,
         },
     }
-    возврат упаковки, "ок"
+    return pack, "ok"
 
 def fire_signal(pack):
     tid = f"{pack['ticker']}_{int(time.time())}"
-    с замком:
+    with lock:
         for v in active_trades.values():
             if v["ticker"] == pack["ticker"]:
                 return
@@ -459,7 +459,7 @@ def fire_signal(pack):
         f"🎯 Направление: {pack['dir']}\n"
         f"⏳ Экспирация: {pack['exp_min']} мин\n"
         f"💰 Цена входа: {pack['entry']}\n\n"
-        f"📊 Сообщить об элементе:\n"
+        f"📊 Характеристики входа:\n"
         f"• Сила сигнала: {m['score']} баллов\n"
         f"• Тренд M5: {m['m5']} | ADX: {m['adx']}\n"
         f"• RSI: {m['rsi']} | Stoch: {m['stoch']}\n"
@@ -471,26 +471,26 @@ def fire_signal(pack):
     threading.Thread(target=track_trade, args=(tid,), daemon=True).start()
 
 def bucket_label(cat, val):
-    если cat == "score":
+    if cat == "score":
         return f"{val} баллов"
     if cat == "adx":
-        Возвращает "ADX 19-25", если значение < 25, иначе ("ADX 25-35", если значение < 35, иначе "ADX 35+")
+        return "ADX 19-25" if val < 25 else ("ADX 25-35" if val < 35 else "ADX 35+")
     if cat == "rsi":
-        Возвращает "RSI <35", если значение < 35, иначе ("RSI >65", если значение > 65, иначе "RSI 35-65")
+        return "RSI <35" if val < 35 else ("RSI >65" if val > 65 else "RSI 35-65")
     return str(val)
 
 def track_trade(tid):
-    с замком:
+    with lock:
         trade = active_trades.get(tid)
-    Если не торговля:
+    if not trade:
         return
     wait_sec = max(1, trade["end_ts"] - time.time())
     time.sleep(wait_sec)
 
-    попробуйте:
+    try:
         c1 = fetch_candles(trade["ticker"], "1m", 25)
         exit_price = c1[-1]["c"]
-    кроме исключения:
+    except Exception:
         exit_price = trade["entry"]
 
     mult = pip_multiplier(trade["nm"])
@@ -500,15 +500,15 @@ def track_trade(tid):
     res_str = "WIN" if is_win else "LOSS"
 
     m = trade["meta"]
-    combo_key = " + ".join(sorted(trade["crits"])) if trade["crits"] else "Без этого"
+    combo_key = " + ".join(sorted(trade["crits"])) if trade["crits"] else "Без критериев"
     prof_key = f"Score:{m['score']} | {bucket_label('adx', m['adx'])} | M5:{m['m5']} | {trade['ex_min']}м"
 
-    с замком:
+    with lock:
         active_trades.pop(tid, None)
         nm = trade["nm"]
-        если is_win:
+        if is_win:
             stats["wins"][nm] = stats["wins"].get(nm, 0) + 1
-        иначе:
+        else:
             stats["losses"][nm] = stats["losses"].get(nm, 0) + 1
 
         for c in trade["crits"]:
@@ -518,15 +518,15 @@ def track_trade(tid):
         c_rec = stats["combos"].setdefault(combo_key, {"w": 0, "l": 0, "net_pips": 0.0, "p5": 0, "p10": 0})
         c_rec["w" if is_win else "l"] += 1
         c_rec["net_pips"] = round(c_rec["net_pips"] + pips, 1)
-        если pips >= 5:
+        if pips >= 5:
             c_rec["p5"] += 1
-        если pips >= 10:
+        if pips >= 10:
             c_rec["p10"] += 1
 
         p_rec = stats["param_profiles"].setdefault(prof_key, {"w": 0, "l": 0, "net_pips": 0.0, "p5": 0})
         p_rec["w" if is_win else "l"] += 1
         p_rec["net_pips"] = round(p_rec["net_pips"] + pips, 1)
-        если pips >= 5:
+        if pips >= 5:
             p_rec["p5"] += 1
 
         b_map = {
@@ -535,14 +535,14 @@ def track_trade(tid):
             "rsi": bucket_label("rsi", m["rsi"]),
             "session": m["session"],
             "exp": f"{trade['ex_min']}м",
-            "пара": нм,
+            "pair": nm,
         }
         for b_cat, b_val in b_map.items():
             b_rec = stats["buckets"][b_cat].setdefault(b_val, {"w": 0, "l": 0})
             b_rec["w" if is_win else "l"] += 1
 
         stats["history"].append({
-            "пара": нм,
+            "pair": nm,
             "dir": trade["dr"],
             "entry": trade["entry"],
             "exit": exit_price,
@@ -551,23 +551,23 @@ def track_trade(tid):
             "exp_min": trade["ex_min"],
             "criteria": trade["crits"],
             "combo": combo_key,
-            "индикаторы": м,
+            "indicators": m,
         })
         if len(stats["history"]) > 300:
             stats["history"] = stats["history"][-300:]
         save_stats()
 
-    icon = " ✅ ПЛЮС" if is_win else "❌ МИНУС"
+    icon = "✅ ПЛЮС" if is_win else "❌ МИНУС"
     pips_txt = f"+{pips}" if pips >= 0 else f"{pips}"
-    отправить(
+    send(
         f"{icon} ПО СДЕЛКЕ {trade['nm']} ({trade['dr']})\n"
         f"• Вход: {trade['entry']} → Выход: {exit_price}\n"
         f"• Результат: {pips_txt} п. ({trade['ex_min']} мин)"
     )
 
-# ================= ОТЧЕТЫ И КАРТА УРОВНЕЙ ================
+# ================= ОТЧЕТЫ И КАРТА УРОВНЕЙ =================
 def levels_map():
-    с замком:
+    with lock:
         pairs_list = list(st["pairs"])
     if not pairs_list:
         send("⚠️ Нет выбранных пар в меню «💱 Пары».")
@@ -575,7 +575,7 @@ def levels_map():
     send("🧱 Строю карту уровней поддержки и сопротивления...")
     lines = ["🧱 КАРТА УРОВНЕЙ (M5 / 30 СВЕЧЕЙ)\n"]
     for t in pairs_list:
-        попробуйте:
+        try:
             c5 = fetch_candles(t, "5m", 30)
             cur = c5[-1]["c"]
             res = max(x["h"] for x in c5)
@@ -585,34 +585,34 @@ def levels_map():
             to_sup = round((cur - sup) * mult, 1)
             lines.append(
                 f"💱 {PAIRS[t]} (Цена: {cur})\n"
-                f" 🔺 Сопротивление: {res} (до него {to_res} п.)\n"
-                f" 🔻 Поддержка: {sup} (до нее {to_sup} п.)"
+                f"  🔺 Сопротивление: {res} (до него {to_res} п.)\n"
+                f"  🔻 Поддержка: {sup} (до неё {to_sup} п.)"
             )
-        за исключением исключения как e:
+        except Exception as e:
             lines.append(f"💱 {PAIRS[t]}: ошибка загрузки ({e})")
     send_long("\n\n".join(lines))
 
 def check_prices():
-    с замком:
+    with lock:
         pairs_list = list(st["pairs"])
     if not pairs_list:
         send("⚠️ Выберите хотя бы одну пару в «💱 Пары».")
         return
     lines = ["🔄 ТЕКУЩИЕ КОТИРОВКИ АКТИВНЫХ ПАР\n"]
     for t in pairs_list:
-        попробуйте:
+        try:
             c1 = fetch_candles(t, "1m", 25)
             lines.append(f"• {PAIRS[t]}: {c1[-1]['c']}")
-        кроме исключения:
+        except Exception:
             lines.append(f"• {PAIRS[t]}: недоступно")
     send("\n".join(lines))
 
 def build_report():
-    с замком:
+    with lock:
         w_total = sum(stats["wins"].values())
         l_total = sum(stats["losses"].values())
         tot = w_total + l_total
-        wr = (w_total / tot * 100,0), если tot > 0, иначе 0,0
+        wr = (w_total / tot * 100.0) if tot > 0 else 0.0
         wins_copy = dict(stats["wins"])
         loss_copy = dict(stats["losses"])
         blocked_copy = dict(stats["blocked"])
@@ -623,23 +623,23 @@ def build_report():
         w = wins_copy.get(p, 0)
         l = loss_copy.get(p, 0)
         p_wr = (w / (w + l) * 100.0) if (w + l) > 0 else 0.0
-        pair_lines.append(f" • {p}: {p_wr:.0f}% (✅ {w} | ❌ {l})")
+        pair_lines.append(f"  • {p}: {p_wr:.0f}% (✅ {w} | ❌ {l})")
 
-    blk_lines = [f" • {k}: {v}" for k, v in blocked_copy.items()]
+    blk_lines = [f"  • {k}: {v}" for k, v in blocked_copy.items()]
 
     return (
         f"📈 ОБЩАЯ СТАТИСТИКА ТОРГОВЛИ\n\n"
         f"• Всего сделок: {tot}\n"
-        f"• Плюсы: ✅ {w_total} | Минусы: ❌ {l_total}\n"
+        f"• Плюсов: ✅ {w_total} | Минусов: ❌ {l_total}\n"
         f"• Общий винрейт: {wr:.1f}%\n\n"
-        f"💱 ПО ВАЛЮТНЫМ ПАРАМАМ:\n"
-        + ("\n".join(pair_lines) ifpair_lines else " Пока нет закрытых сделок") + "\n\n"
+        f"💱 ПО ВАЛЮТНЫМ ПАРАМ:\n"
+        + ("\n".join(pair_lines) if pair_lines else "  Пока нет закрытых сделок") + "\n\n"
         f"🛡 ОТФИЛЬТРОВАНО ШУМОВЫХ ВХОДОВ:\n"
         + "\n".join(blk_lines)
     )
 
 def build_top_passing_report():
-    с замком:
+    with lock:
         hist = list(stats["history"])
         combos = {k: dict(v) for k, v in stats["combos"].items()}
         profiles = {k: dict(v) for k, v in stats["param_profiles"].items()}
@@ -647,11 +647,11 @@ def build_top_passing_report():
         return (
             "🏆 ТОП КОМБИНАЦИИ И ПАРАМЕТРЫ\n\n"
             "Пока нет закрытых сделок для формирования рейтинга.\n"
-            «Как только появляются первые результаты, здесь отобразятся самые проходимые связки с полными благополучными».
+            "Как только появятся первые результаты, здесь отобразятся самые проходимые связки с полными характеристиками."
         )
     combo_chars = {}
     for h in hist:
-        cmb = h.get("combo") or (" + ".join(sorted(h.get("criteria", []))) if h.get("criteria") else "Без интегрирован")
+        cmb = h.get("combo") or (" + ".join(sorted(h.get("criteria", []))) if h.get("criteria") else "Без критериев")
         ind = h.get("indicators", {})
         c_data = combo_chars.setdefault(cmb, {
             "scores": [], "adxs": [], "rsis": [], "stochs": [],
@@ -666,22 +666,22 @@ def build_top_passing_report():
         if isinstance(ind.get("stoch"), (int, float)):
             c_data["stochs"].append(ind["stoch"])
         sess = ind.get("session")
-        если сессия:
-            c_data["sessions"][sess] = c_data["sessions"].get(sess, 0) + (1, если h["result"] == "WIN", иначе 0)
+        if sess:
+            c_data["sessions"][sess] = c_data["sessions"].get(sess, 0) + (1 if h["result"] == "WIN" else 0)
         ex_m = f"{h.get('exp_min', 3)}м"
-        c_data["exps"][ex_m] = c_data["exps"].get(ex_m, 0) + (1, если h["result"] == "WIN", иначе 0)
+        c_data["exps"][ex_m] = c_data["exps"].get(ex_m, 0) + (1 if h["result"] == "WIN" else 0)
         pr = h.get("pair")
-        если pr:
-            c_data["pairs"][pr] = c_data["pairs"].get(pr, 0) + (1, если h["result"] == "WIN", иначе 0)
+        if pr:
+            c_data["pairs"][pr] = c_data["pairs"].get(pr, 0) + (1 if h["result"] == "WIN" else 0)
         m5 = ind.get("m5")
-        если m5:
+        if m5:
             c_data["m5s"][m5] = c_data["m5s"].get(m5, 0) + 1
 
     ranked_combos = []
     for cmb, v in combos.items():
         tot = v["w"] + v["l"]
-        если tot == 0 или v["w"] == 0:
-            продолжить
+        if tot == 0 or v["w"] == 0:
+            continue
         wr = (v["w"] / tot) * 100.0
         ranked_combos.append((cmb, v["w"], v["l"], tot, wr, v.get("net_pips", 0), v.get("p5", 0), v.get("p10", 0)))
     ranked_combos.sort(key=lambda x: (x[3] >= 2, x[4], x[1], x[5]), reverse=True)
@@ -697,56 +697,56 @@ def build_top_passing_report():
         best_exp = max(ch.get("exps", {"—": 0}).items(), key=lambda x: x[1])[0]
         top_pairs = [p for p, cnt in sorted(ch.get("pairs", {}).items(), key=lambda x: x[1], reverse=True) if cnt > 0][:2]
         pairs_str = ", ".join(top_pairs) if top_pairs else "—"
-        net_str = f"+{net_c}п", если net_c >= 0, иначе f"{net_c}п"
+        net_str = f"+{net_c}п" if net_c >= 0 else f"{net_c}п"
         badge = "🥇" if idx == 1 else ("🥈" if idx == 2 else ("🥉" if idx == 3 else "🔹"))
         cmb_blocks.append(
-            f"{badge} #{idx}. Винрейт: {wr_c:.0f}% ( ✅ {w_c} | ❌ {l_c} | Прибыль: {net_str})\n"
-            f" 🧩 Комбинация: {cmb}\n"
-            f" 📋 Характеристики входов:\n"
-            f" • Сила: {avg_sc} б. | ADX: {avg_adx} | RSI: {avg_rsi} | Stoch: {avg_st}\n"
-            f" • Лучшая сессия: {best_sess} | Экспирация: {best_exp}\n"
-            f" • Импульс: +5п ({p5_c}) / +10п ({p10_c}) | Топ пары: {pairs_str}"
+            f"{badge} #{idx}. Винрейт: {wr_c:.0f}% (✅ {w_c} | ❌ {l_c} | Профит: {net_str})\n"
+            f"  🧩 Комбинация: {cmb}\n"
+            f"  📋 Характеристики входов:\n"
+            f"     • Сила: {avg_sc} б. | ADX: {avg_adx} | RSI: {avg_rsi} | Stoch: {avg_st}\n"
+            f"     • Лучшая сессия: {best_sess} | Экспирация: {best_exp}\n"
+            f"     • Импульс: +5п ({p5_c}) / +10п ({p10_c}) | Топ пары: {pairs_str}"
         )
 
     ranked_profiles = []
     for prof, v in profiles.items():
         tot = v["w"] + v["l"]
-        если tot == 0 или v["w"] == 0:
-            продолжить
+        if tot == 0 or v["w"] == 0:
+            continue
         wr = (v["w"] / tot) * 100.0
         ranked_profiles.append((prof, v["w"], v["l"], tot, wr, v.get("net_pips", 0), v.get("p5", 0)))
     ranked_profiles.sort(key=lambda x: (x[3] >= 2, x[4], x[1], x[5]), reverse=True)
 
     prof_blocks = []
     for idx, (prof, w_p, l_p, tot_p, wr_p, net_p, p5_p) in enumerate(ranked_profiles[:8], 1):
-        net_str = f"+{net_p}п", если net_p >= 0, иначе f"{net_p}п"
+        net_str = f"+{net_p}п" if net_p >= 0 else f"{net_p}п"
         prof_blocks.append(
-            f" 🟢 #{idx}. {wr_p:.0f}% (✅{w_p}|❌{l_p} | {net_str} | >5п: {p5_p})\n"
-            f" └ Параметры: {prof}"
+            f"  🟢 #{idx}. {wr_p:.0f}% (✅{w_p}|❌{l_p} | {net_str} | >5п: {p5_p})\n"
+            f"     └ Параметры: {prof}"
         )
 
     return (
         f"🏆 ОТЧЕТ ПО САМЫМ ПРОХОДИМЫМ КОМБИНАЦИЯМ И ПАРАМЕТРАМ\n"
-        f"Сортировка по стабильности победы, винрейту и чистой прибыли в пунктах\n\n"
+        f"Сортировка по стабильности побед, винрейту и чистому профиту в пунктах\n\n"
         f"🧩 ТОП КОМБИНАЦИЙ ИНДИКАТОРОВ (С ХАРАКТЕРИСТИКАМИ):\n\n"
-        + ("\n\n".join(cmb_blocks) if cmb_blocks else " Пока нет плюсовых комбинаций") + "\n\n"
+        + ("\n\n".join(cmb_blocks) if cmb_blocks else "  Пока нет плюсовых комбинаций") + "\n\n"
         f"⚙️ ТОП ПРОФИЛЕЙ ПАРАМЕТРОВ ВХОДА:\n"
-        + ("\n".join(prof_blocks) if prof_blocks else " Пока недостаточно данных по профилям")
+        + ("\n".join(prof_blocks) if prof_blocks else "  Пока недостаточно данных по профилям")
     )
 
 def build_smart_audit():
-    с замком:
+    with lock:
         hist = list(stats["history"])
         combos = {k: dict(v) for k, v in stats["combos"].items()}
         bkts = {k: {ik: dict(iv) for ik, iv in v.items()} for k, v in stats["buckets"].items()}
         crit_copy = {k: dict(v) for k, v in stats["crit"].items()}
 
     tot = len(hist)
-    если общее количество < 3:
+    if tot < 3:
         return (
             "🧠 УМНЫЙ АУДИТ И АНАЛИЗ КОМБИНАЦИЙ\n\n"
             f"Пока собрано слишком мало сделок ({tot} из 3 минимальных).\n"
-            «Поскольку только закроется хотя бы 3–5 сделок, здесь будет осуществляться полный разбор связок, параметров и рекомендаций на этой сессии».
+            "Как только закроется хотя бы 3–5 сделок, здесь появится полный разбор связок, параметров и рекомендации на следующую сессию."
         )
 
     wins_list = [h for h in hist if h["result"] == "WIN"]
@@ -763,8 +763,8 @@ def build_smart_audit():
     combo_stats = []
     for k, v in combos.items():
         c_tot = v["w"] + v["l"]
-        если c_tot == 0:
-            продолжить
+        if c_tot == 0:
+            continue
         wr = (v["w"] / c_tot) * 100.0
         net = v.get("net_pips", 0)
         combo_stats.append((k, v["w"], v["l"], c_tot, wr, net))
@@ -772,16 +772,16 @@ def build_smart_audit():
     best_combos = sorted([c for c in combo_stats if c[4] >= 55.0], key=lambda x: (x[3] >= 2, x[4], x[5]), reverse=True)[:6]
     worst_combos = sorted([c for c in combo_stats if c[4] < 50.0], key=lambda x: (x[3] >= 2, -x[4], -x[5]), reverse=True)[:5]
 
-    best_cmb_lines = [f" 🟢 {wr:.0f}% (✅{w_c}|❌{l_c} | {'+'+str(net)+'п' if net>=0 else str(net)+'п'})\n └ {k}" for k, w_c, l_c, _, wr, net in best_combos]
-    worst_cmb_lines = [f" 🔴 {wr:.0f}% (✅{w_c}|❌{l_c} | {'+'+str(net)+'п' if net>=0 else str(net)+'п'})\n └ {k}" for k, w_c, l_c, _, wr, net in worst_combos]
+    best_cmb_lines = [f"  🟢 {wr:.0f}% (✅{w_c}|❌{l_c} | {'+'+str(net)+'п' if net>=0 else str(net)+'п'})\n     └ {k}" for k, w_c, l_c, _, wr, net in best_combos]
+    worst_cmb_lines = [f"  🔴 {wr:.0f}% (✅{w_c}|❌{l_c} | {'+'+str(net)+'п' if net>=0 else str(net)+'п'})\n     └ {k}" for k, w_c, l_c, _, wr, net in worst_combos]
 
     def best_bucket_item(cat, min_trades=1):
         items = []
         for k, v in bkts.get(cat, {}).items():
             t_cnt = v["w"] + v["l"]
-            если t_cnt >= min_trades:
+            if t_cnt >= min_trades:
                 items.append((k, (v["w"] / t_cnt) * 100.0, v["w"], v["l"], t_cnt))
-        Если это не элементы:
+        if not items:
             return None
         items.sort(key=lambda x: (x[4] >= 2, x[1], x[2]), reverse=True)
         return items[0]
@@ -790,11 +790,11 @@ def build_smart_audit():
         items = []
         for k, v in bkts.get(cat, {}).items():
             t_cnt = v["w"] + v["l"]
-            если t_cnt >= min_trades:
+            if t_cnt >= min_trades:
                 wr_val = (v["w"] / t_cnt) * 100.0
-                если wr_val < 50.0:
+                if wr_val < 50.0:
                     items.append((k, wr_val, v["w"], v["l"]))
-        Если это не элементы:
+        if not items:
             return None
         items.sort(key=lambda x: (x[1], -x[3]))
         return items[0]
@@ -810,9 +810,9 @@ def build_smart_audit():
     top_ind, bad_ind = [], []
     for k, v in crit_copy.items():
         t_cnt = v["w"] + v["l"]
-        если t_cnt >= 2:
+        if t_cnt >= 2:
             wr_v = (v["w"] / t_cnt) * 100.0
-            если wr_v >= 58.0:
+            if wr_v >= 58.0:
                 top_ind.append((k, wr_v, v["w"], v["l"]))
             elif wr_v < 45.0:
                 bad_ind.append((k, wr_v, v["w"], v["l"]))
@@ -820,88 +820,88 @@ def build_smart_audit():
     bad_ind.sort(key=lambda x: (x[1], -x[3]))
 
     recs = []
-    если w_score > l_score + 0.4:
+    if w_score > l_score + 0.4:
         rec_sc = int(round(w_score))
-        Recs.append(f"• Входить только от {rec_sc}+ баллов (средний балл плюсов: {w_score}, минусов: {l_score}).")
-    если b_score:
-        Recs.append(f"• Самый результативный диапазон силы: {b_score[0]} ({b_score[1]:.0f}% победы).")
-    если b_adx:
-        Recs.append(f"• Оптимальная сила тренда: {b_adx[0]} ({b_adx[1]:.0f}% победы).")
-    если b_exp:
-        Recs.append(f"• Лучшее время истечения: {b_exp[0]} ({b_exp[1]:.0f}% победы) — зафиксируйте его в «⏳ Время».")
-    если b_sess:
-        Recs.append(f"• Самая прибыльная сессия: {b_sess[0]} ({b_sess[1]:.0f}% побед).")
-    если top_ind:
+        recs.append(f"• Входить преимущественно от {rec_sc}+ баллов (средний балл плюсов: {w_score}, минусов: {l_score}).")
+    if b_score:
+        recs.append(f"• Самый результативный диапазон силы: {b_score[0]} ({b_score[1]:.0f}% побед).")
+    if b_adx:
+        recs.append(f"• Оптимальная сила тренда: {b_adx[0]} ({b_adx[1]:.0f}% побед).")
+    if b_exp:
+        recs.append(f"• Лучшее время экспирации: {b_exp[0]} ({b_exp[1]:.0f}% побед) — зафиксируйте его в «⏳ Время».")
+    if b_sess:
+        recs.append(f"• Самая прибыльная сессия: {b_sess[0]} ({b_sess[1]:.0f}% побед).")
+    if top_ind:
         ind_names = ", ".join(f"{x[0]} ({x[1]:.0f}%)" for x in top_ind[:3])
-        Recs.append(f"• Делайте упор на сигналы, где есть: {ind_names}.")
-    если bad_ind:
+        recs.append(f"• Делайте упор на сигналы, где есть: {ind_names}.")
+    if bad_ind:
         bad_names = ", ".join(f"{x[0]} ({x[1]:.0f}%)" for x in bad_ind[:2])
-        Recs.append(f"• Осторожнее с сигналами только по: {bad_names} (низкая проходимость).")
-    если w_pair:
-        Recs.append(f"• Временно отключите пару {w_pair[0]} (винрейт {w_pair[1]:.0f}%, ✅{w_pair[2]}|❌{w_pair[3]}).")
-    если st["soft"] и len(wins_list) < len(loss_list):
-        Recs.append("• Переключите фильтр в режим «Строгий» для отсева слабых входов.")
+        recs.append(f"• Осторожнее с сигналами только по: {bad_names} (низкая проходимость).")
+    if w_pair:
+        recs.append(f"• Временно отключите пару {w_pair[0]} (винрейт {w_pair[1]:.0f}%, ✅{w_pair[2]}|❌{w_pair[3]}).")
+    if st["soft"] and len(wins_list) < len(loss_list):
+        recs.append("• Переключите фильтр в режим «Строгий» для отсева слабых входов.")
 
     param_summary = [
-        f" • Средний балл: ✅ Плюс: {w_score} | ❌ Минус: {l_score}",
-        f" • Средний ADX: ✅ Плюс: {w_adx} | ❌ Минус: {l_adx}",
-        f" • Средний RSI: ✅ Плюс: {w_rsi} | ❌ Минус: {l_rsi}",
+        f"  • Средний балл: ✅ Плюс: {w_score} | ❌ Минус: {l_score}",
+        f"  • Средний ADX: ✅ Плюс: {w_adx} | ❌ Минус: {l_adx}",
+        f"  • Средний RSI: ✅ Плюс: {w_rsi} | ❌ Минус: {l_rsi}",
     ]
-    если b_pair:
-        param_summary.append(f" • Лучшая пара: 🟢 {b_pair[0]} — {b_pair[1]:.0f}% (✅{b_pair[2]}|❌{b_pair[3]})")
-    если b_rsi:
-        param_summary.append(f" • Лучший RSI: 🟢 {b_rsi[0]} — {b_rsi[1]:.0f}%")
+    if b_pair:
+        param_summary.append(f"  • Лучшая пара: 🟢 {b_pair[0]} — {b_pair[1]:.0f}% (✅{b_pair[2]}|❌{b_pair[3]})")
+    if b_rsi:
+        param_summary.append(f"  • Лучший RSI: 🟢 {b_rsi[0]} — {b_rsi[1]:.0f}%")
 
     return (
         f"🧠 УМНЫЙ АУДИТ И АНАЛИЗ СДЕЛОК\n"
-        f"Проанализировано закрытых сделок: {tot} ( ✅ {len(wins_list)} | ❌ {len(loss_list)})\n\n"
+        f"Проанализировано закрытых сделок: {tot} (✅ {len(wins_list)} | ❌ {len(loss_list)})\n\n"
         f"📐 Сравнение параметров (Плюс vs Минус):\n" + "\n".join(param_summary) + "\n\n"
         f"🏆 САМЫЕ ЭФФЕКТИВНЫЕ КОМБИНАЦИИ (В ПЛЮСЕ):\n"
-        + ("\n".join(best_cmb_lines) if best_cmb_lines else " Пока достаточно повторяющихся плюсовых связок") + "\n\n"
+        + ("\n".join(best_cmb_lines) if best_cmb_lines else "  Пока недостаточно повторяющихся плюсовых связок") + "\n\n"
         f"⚠️ УБЫТОЧНЫЕ КОМБИНАЦИИ (В МИНУСЕ):\n"
-        + ("\n".join(worst_cmb_lines) if худшие_cmb_lines else " Явно убыточных связок не выявлено") + "\n\n"
+        + ("\n".join(worst_cmb_lines) if worst_cmb_lines else "  Явно убыточных связок не выявлено") + "\n\n"
         f"🎯 ПЛАН УЛУЧШЕНИЯ НА СЛЕДУЮЩУЮ СЕССИЮ:\n"
-        + ("\n".join(recs) if Recs else " Продолжайте работу по текущим настройкам.")
+        + ("\n".join(recs) if recs else "  Продолжайте работу по текущим настройкам.")
     )
 
-# ================= СКАНЕР И ОПРОС =================
+# ================= СКАНЕР И POLLING =================
 def _analyze_safe(args):
-    т, ман = арг.
-    попробуйте:
+    t, man = args
+    try:
         return t, analyze(t, PAIRS[t], man)
-    за исключением исключения как e:
+    except Exception as e:
         print(f"[Ошибка анализа {t}]: {e}")
-        с замком:
+        with lock:
             st["err"] += 1
-        return t, (Нет, "ошибка")
+        return t, (None, "ошибка")
 
 def manual():
-    с замком:
+    with lock:
         pairs_list = list(st["pairs"])
     if not pairs_list:
-        send("⚠️ Выберите пару в меню «💱 Пары»!»)
+        send("⚠️ Выберите пары в меню «💱 Пары»!")
         return
     send(f"🔎 Ищу сигналы ({STRATS[st['mode']]})...")
     f, fl = 0, []
-    с ThreadPoolExecutor(max_workers=6 в качестве примера:
-        результаты = список(ex.map(_analyze_safe, [(t, True) for t in pairs_list]))
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        results = list(ex.map(_analyze_safe, [(t, True) for t in pairs_list]))
     for t, (pack, status) in results:
-        если упаковка:
+        if pack:
             fire_signal(pack)
             f += 1
         elif status == "флет":
             fl.append(PAIRS[t])
-    если f == 0:
+    if f == 0:
         fi = f"\n💤 Во флете (ADX < 19 / низкий ATR): {', '.join(fl)}" if fl else ""
-        send(f"📭 Сигналов сейчас нет.{fi}\n💡 попробуйте «🎛 Фильтр: Мягкий».\nЦена: {st['price']}")
+        send(f"📭 Сигналов сейчас нет.{fi}\n💡 Попробуйте «🎛 Фильтр: Мягкий».\nЦена: {st['price']}")
 
 def scan():
     while True:
-        если st["run"]:
-            с замком:
+        if st["run"]:
+            with lock:
                 pairs_list = list(st["pairs"])
-            если pairs_list:
-                с ThreadPoolExecutor(max_workers=6 в качестве примера:
+            if pairs_list:
+                with ThreadPoolExecutor(max_workers=6) as ex:
                     results = list(ex.map(_analyze_safe, [(t, False) for t in pairs_list]))
                 for _, (pack, _) in results:
                     if pack and st["run"]:
@@ -909,38 +909,38 @@ def scan():
         time.sleep(15)
 
 def poll():
-    выключено = 0
+    off = 0
     while True:
-        попробуйте:
+        try:
             res = requests.get(f"{TG}/getUpdates", params={"offset": off, "timeout": 10}, timeout=15).json()
             for u in res.get("result", []):
                 off = u["update_id"] + 1
                 if "message" in u and "text" in u["message"] and str(u["message"]["chat"]["id"]) == CHAT_ID:
                     tx = u["message"]["text"]
-                    если tx == "/start":
+                    if tx == "/start":
                         send("🤖 PRO-бот v6.3 (Yahoo Finance без ключей, защита от ложных пробоев и контртренда) готов!")
                     elif tx == "🔍 Поиск сигналов":
                         threading.Thread(target=manual, daemon=True).start()
                     elif tx == "🧱 Карта уровней":
                         threading.Thread(target=levels_map, daemon=True).start()
                     elif tx == "🎯 Стратегия":
-                        send("🎯 Выберите торговую динамику:", inline=kb_strat())
+                        send("🎯 Выберите торговую стратегию:", inline=kb_strat())
                     elif tx.startswith("🎛 Фильтр:"):
                         st["soft"] = not st["soft"]
                         mode_name = "Мягкий (от 2 баллов)" if st["soft"] else "Строгий (от 4 баллов)"
-                        send(f"🎛 Фильтр режима изменен на: {mode_name}")
+                        send(f"🎛 Режим фильтра изменен на: {mode_name}")
                     elif tx == "💱 Пары":
                         send(f"💱 Выберите валютные пары (активно: {len(st['pairs'])}):", inline=kb_pairs())
                     elif tx == "⏳ Время":
-                        send("⏳ Выберите время экспирации транзакции:", inline=kb_exp())
+                        send("⏳ Выберите время экспирации сделки:", inline=kb_exp())
                     elif tx == "📈 Статистика и Отчет":
                         send_long(build_report())
-                    elif tx == "🏆 Топ связок и параметров":
+                    elif tx == "🏆 Топ связки и параметры":
                         send_long(build_top_passing_report())
-                    elif tx == "🧠 Умный аудит и оценка":
+                    elif tx == "🧠 Умный аудит и комбинации":
                         send_long(build_smart_audit())
                     elif tx == "⏳ Активные сделки":
-                        с замком:
+                        with lock:
                             now = time.time()
                             act_list = []
                             for v in active_trades.values():
@@ -949,15 +949,15 @@ def poll():
                                 c_info = ", ".join(v.get("crits", [])) or "—"
                                 act_list.append(
                                     f"• {v['nm']} ({v['dr']}, {v.get('ex_min', '-')}м) | Осталось: {rem} сек.\n"
-                                    f" └ Вход: {v['entry']} | Балл: {m_info.get('score','-')} | ADX: {m_info.get('adx','-')} | RSI: {m_info.get('rsi','-')} | M5: {m_info.get('m5','-')}\n"
-                                    f" └ Связка: {c_info}"
+                                    f"  └ Вход: {v['entry']} | Балл: {m_info.get('score','-')} | ADX: {m_info.get('adx','-')} | RSI: {m_info.get('rsi','-')} | M5: {m_info.get('m5','-')}\n"
+                                    f"  └ Связка: {c_info}"
                                 )
-                        если act_list:
+                        if act_list:
                             send_long("⏳ АКТИВНЫЕ СДЕЛКИ В РАБОТЕ (С ХАРАКТЕРИСТИКАМИ):\n\n" + "\n\n".join(act_list))
-                        иначе:
+                        else:
                             send("💤 Сейчас нет активных открытых сделок.")
                     elif tx == "🗑 Сброс статистики":
-                        с замком:
+                        with lock:
                             stats["wins"].clear()
                             stats["losses"].clear()
                             stats["crit"].clear()
@@ -967,7 +967,7 @@ def poll():
                             stats["buckets"] = {"score": {}, "adx": {}, "rsi": {}, "session": {}, "exp": {}, "pair": {}}
                             stats["blocked"] = {"ADX Флет": 0, "Против M5": 0, "Слабый балл": 0, "Низкий ATR": 0}
                             save_stats()
-                        send("🗑 Вся статистика, информация, профили и журналы сделок постепенно очищаются!")
+                        send("🗑 Вся статистика, комбинации, профили и журнал сделок успешно очищены!")
                     elif tx in ("⏸ Пауза", "▶️ Старт"):
                         st["run"] = not st["run"]
                         send("▶️ Автопоиск сигналов ЗАПУЩЕН" if st["run"] else "⏸ Автопоиск сигналов НА ПАУЗЕ")
@@ -976,7 +976,7 @@ def poll():
                         exp_txt = "Авто (2–5 мин)" if st["exp"] == "AUTO" else f"{st['exp']} мин"
                         run_txt = "🟢 Включен" if st["run"] else "🔴 На паузе"
                         flt_txt = "Мягкий" if st["soft"] else "Строгий"
-                        отправить(
+                        send(
                             f"📊 ТЕКУЩИЙ СТАТУС БОТА\n\n"
                             f"• Автопоиск: {run_txt}\n"
                             f"• Стратегия: {STRATS[st['mode']]}\n"
@@ -987,40 +987,40 @@ def poll():
                             f"• Последняя цена: {st['price']}\n"
                             f"• Ошибок сети: {st['err']}"
                         )
-                    elif tx == "🔄 Проверка цены":
+                    elif tx == "🔄 Проверка цен":
                         threading.Thread(target=check_prices, daemon=True).start()
                 elif "callback_query" in u:
                     cq = u["callback_query"]
                     if str(cq["message"]["chat"]["id"]) != CHAT_ID:
-                        продолжить
+                        continue
                     data = cq.get("data", "")
                     mid = cq["message"]["message_id"]
                     tg("answerCallbackQuery", {"callback_query_id": cq["id"]})
-                    Если data.startswith("m_"):
+                    if data.startswith("m_"):
                         st["mode"] = data[2:]
                         tg("editMessageReplyMarkup", {"chat_id": CHAT_ID, "message_id": mid, "reply_markup": kb_strat()})
                     elif data.startswith("p_"):
                         val = data[2:]
-                        с замком:
-                            если val == "ALL":
+                        with lock:
+                            if val == "ALL":
                                 st["pairs"] = list(PAIRS.keys())
                             elif val == "NONE":
                                 st["pairs"] = []
                             elif val in PAIRS:
                                 if val in st["pairs"]:
                                     st["pairs"].remove(val)
-                                иначе:
+                                else:
                                     st["pairs"].append(val)
                         tg("editMessageReplyMarkup", {"chat_id": CHAT_ID, "message_id": mid, "reply_markup": kb_pairs()})
                     elif data.startswith("e_"):
                         val = data[2:]
                         st["exp"] = "AUTO" if val == "AUTO" else int(val)
                         tg("editMessageReplyMarkup", {"chat_id": CHAT_ID, "message_id": mid, "reply_markup": kb_exp()})
-        за исключением исключения как e:
+        except Exception as e:
             print(f"[Ошибка polling]: {e}")
             time.sleep(3)
 
-если __name__ == "__main__":
+if __name__ == "__main__":
     print("Запуск бота...")
     threading.Thread(target=scan, daemon=True).start()
     send("🤖 Бот v6.3 запущен на Yahoo Finance! Ключи не требуются.")
