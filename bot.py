@@ -2,9 +2,8 @@ import os, time, random, threading, requests
 
 TOKEN = os.getenv("BOT_TOKEN") or "9235436467:AAFf-pj1GI0lDiSjtk1GktWex7PqBdZb6GA"
 CHAT_ID = "6139378752"
-TG = f"https://telegram.org{TOKEN}"
-YH = "https://yahoo.com"
-
+TG = "https://" + "api.telegram.org" + "/bot" + TOKEN
+YH = "https://" + "query1." + "finance." + "yahoo.com" + "/v8/finance/chart/"
 PAIRS = {
     "EURUSD=X": "EUR/USD", "GBPUSD=X": "GBP/USD", "USDJPY=X": "USD/JPY",
     "AUDUSD=X": "AUD/USD", "USDCAD=X": "USD/CAD", "USDCHF=X": "USD/CHF",
