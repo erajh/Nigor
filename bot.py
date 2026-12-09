@@ -9,7 +9,6 @@ import requests
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
-# ================= НАСТРОЙКИ =================
 TOKEN = os.getenv("BOT_TOKEN", "9235436467:AAG8Zdgvcb3TbXqmYkv5bc8-KfBcxuu0Em0").strip()
 CHAT_ID = os.getenv("CHAT_ID", "6139378752").strip()
 
@@ -20,6 +19,7 @@ YH_HOSTS = [
 ]
 
 STATS_FILE = "bot_stats.json"
+AI_MEMORY_FILE = "bot_ai_permanent_memory.json"
 CONFIG_FILE = "bot_config.json"
 TRADES_FILE = "bot_trades.json"
 
@@ -33,11 +33,12 @@ PAIRS = {
 }
 
 STRATS = {
-    "ALL": "🌐 Комплекс (Все стратегии + фильтры)",
-    "TREND": "📈 По тренду (EMA Веер + ADX + M5)",
+    "ALL": "🌐 Комплекс (Все стратегии + MTF 1/3/5)",
+    "TREND": "📈 По тренду (EMA Веер + ADX + MTF)",
     "LEVELS": "🧱 Отбой от S/R + Круглые + BB",
-    "BREAK": "💥 Пробой уровня + Импульс ATR + MACD",
-    "MACD0": "⚡ MACD Zero + Фибо OTE (61.8-78.6%)",
+    "BREAK": "💥 Тройной Пробой уровня + Импульс + 3x MACD",
+    "MACD0": "⚡ MACD Zero + Фибо OTE & Расширение",
+    "ELLIOTT": "🌊 Волны Эллиотта + Фибо Расширение (1.618)",
     "VPVR": "📊 Объемы (VPVR POC + Разворот)",
     "PA": "🕯 Price Action + Стохастик",
     "DIV": "📉 Дивергенция Wilder RSI / MACD"
@@ -137,14 +138,27 @@ def default_stats():
             "session": {},
             "exp": {},
             "pair": {},
+            "mtf": {},
         },
         "blocked": {
             "ADX Флет": 0,
-            "Против M5": 0,
+            "Против MTF (M3/M5)": 0,
             "Слабый балл": 0,
             "Низкий ATR": 0,
+            "Ложный пробой (3x MACD)": 0,
             "Активная сделка": 0,
         },
+    }
+
+
+def default_ai_memory():
+    return {
+        "total_learned_trades": 0,
+        "combos": {},
+        "param_profiles": {},
+        "crit": {},
+        "mtf_patterns": {},
+        "last_updated": "-",
     }
 
 
@@ -170,11 +184,29 @@ def load_stats():
     return base
 
 
+def load_ai_memory():
+    base = default_ai_memory()
+    if os.path.exists(AI_MEMORY_FILE):
+        try:
+            with open(AI_MEMORY_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return deep_merge(base, data)
+        except Exception as e:
+            print(f"[Ошибка загрузки памяти ИИ]: {e}")
+    return base
+
+
 stats = load_stats()
+ai_memory = load_ai_memory()
 
 
 def save_stats():
     atomic_json_save(STATS_FILE, stats)
+
+
+def save_ai_memory():
+    atomic_json_save(AI_MEMORY_FILE, ai_memory)
 
 
 def fp(t, p):
@@ -189,7 +221,6 @@ def esc(val):
     return html.escape(str(val))
 
 
-# ================= TELEGRAM API =================
 def main_kb():
     with lock:
         is_run = st["run"]
@@ -298,7 +329,6 @@ def send_long(text):
         send(buf)
 
 
-# ================= СЕССИИ И YAHOO FINANCE =================
 def get_session_info():
     h = datetime.now(timezone.utc).hour
     if 7 <= h < 12:
@@ -317,7 +347,7 @@ def fetch_candles(t):
     random.shuffle(hosts)
     for host in hosts:
         try:
-            url = f"{host}{t}?interval=1m&range=1d&_={random.randint(100000, 999999)}"
+            url = f"{host}{t}?interval=1m&range=2d&_={random.randint(100000, 999999)}"
             resp = sess.get(url, timeout=8)
             if resp.status_code != 200:
                 continue
@@ -348,7 +378,21 @@ def fetch_candles(t):
     return None
 
 
-# ================= ИНДИКАТОРЫ И ПАТТЕРНЫ =================
+def resample_candles(o, h, l, c, v, step):
+    ro, rh, rl, rc, rv = [], [], [], [], []
+    n = len(c)
+    start = n % step
+    for i in range(start, n, step):
+        chunk_c = c[i:i + step]
+        if len(chunk_c) == step:
+            ro.append(o[i])
+            rh.append(max(h[i:i + step]))
+            rl.append(min(l[i:i + step]))
+            rc.append(chunk_c[-1])
+            rv.append(sum(v[i:i + step]))
+    return ro, rh, rl, rc, rv
+
+
 def calc_ema_series(a, p):
     if not a:
         return []
@@ -356,6 +400,17 @@ def calc_ema_series(a, p):
     for x in a[1:]:
         r.append(x * k + r[-1] * (1.0 - k))
     return r
+
+
+def calc_macd_series(c, fast=12, slow=26, sig=9):
+    if len(c) < slow + sig:
+        return [0.0] * len(c), [0.0] * len(c), [0.0] * len(c)
+    ef = calc_ema_series(c, fast)
+    es = calc_ema_series(c, slow)
+    ml = [ef[i] - es[i] for i in range(len(c))]
+    sl = calc_ema_series(ml, sig)
+    hist = [ml[i] - sl[i] for i in range(len(c))]
+    return ml, sl, hist
 
 
 def wilder_rsi(a, p=14):
@@ -416,22 +471,86 @@ def calc_adx(h, l, c, p=14):
 
 
 def calc_bb(c, p=20, mult=2.0):
+    if len(c) < p:
+        return c[-1], c[-1], c[-1]
     sub = c[-p:]
     mid = sum(sub) / p
     sd = math.sqrt(sum((x - mid) ** 2 for x in sub) / p)
     return mid + mult * sd, mid, mid - mult * sd
 
 
-def get_m5_trend(c):
-    m5 = [c[i] for i in range(4, len(c), 5)]
-    if len(m5) < 25:
-        return "NEUTRAL"
-    e9, e21 = calc_ema_series(m5, 9), calc_ema_series(m5, 21)
-    if m5[-1] > e9[-1] and e9[-1] > e21[-1]:
-        return "UP"
-    if m5[-1] < e9[-1] and e9[-1] < e21[-1]:
-        return "DOWN"
-    return "NEUTRAL"
+def analyze_timeframe_snapshot(o, h, l, c, label):
+    if len(c) < 35:
+        return {
+            "tf": label,
+            "dir": "NEUTRAL",
+            "ema": "Флет",
+            "rsi": 50.0,
+            "adx": 15.0,
+            "macd": "0",
+            "stoch": 50.0,
+            "summary": f"{label}: мало данных",
+        }
+    e9 = calc_ema_series(c, 9)
+    e21 = calc_ema_series(c, 21)
+    e50 = calc_ema_series(c, 50) if len(c) >= 50 else e21
+    rsi_v = round(wilder_rsi(c, 14)[-1], 1)
+    adx_v = calc_adx(h, l, c, 14)
+    ml, sl, hist = calc_macd_series(c, 12, 26, 9)
+    sk, _ = calc_stoch(h, l, c, 14, 3)
+    sk = round(sk, 1)
+
+    bull_pts = 0
+    bear_pts = 0
+    if c[-1] > e9[-1] > e21[-1]:
+        bull_pts += 2
+        ema_txt = "EMA↑"
+    elif c[-1] < e9[-1] < e21[-1]:
+        bear_pts += 2
+        ema_txt = "EMA↓"
+    else:
+        ema_txt = "EMA~"
+
+    if e21[-1] > e50[-1]:
+        bull_pts += 1
+    elif e21[-1] < e50[-1]:
+        bear_pts += 1
+
+    if ml[-1] > sl[-1] and hist[-1] > 0:
+        bull_pts += 1
+        macd_txt = "MACD+"
+    elif ml[-1] < sl[-1] and hist[-1] < 0:
+        bear_pts += 1
+        macd_txt = "MACD-"
+    else:
+        macd_txt = "MACD~"
+
+    if rsi_v > 53:
+        bull_pts += 1
+    elif rsi_v < 47:
+        bear_pts += 1
+
+    if bull_pts >= 3 and bull_pts > bear_pts:
+        direction = "UP"
+        icon = "🟢 ВВЕРХ"
+    elif bear_pts >= 3 and bear_pts > bull_pts:
+        direction = "DOWN"
+        icon = "🔴 ВНИЗ"
+    else:
+        direction = "NEUTRAL"
+        icon = "🟡 ФЛЕТ"
+
+    summary = f"{label}: {icon} ({ema_txt} | {macd_txt} | RSI {rsi_v} | ADX {adx_v} | Stoch {sk})"
+    return {
+        "tf": label,
+        "dir": direction,
+        "ema": ema_txt,
+        "rsi": rsi_v,
+        "adx": adx_v,
+        "macd": macd_txt,
+        "stoch": sk,
+        "summary": summary,
+    }
 
 
 def is_round_number(t, price, tol):
@@ -480,64 +599,153 @@ def get_strong_levels(t, h, l, c, v, tol):
     return sup, res_l, mir
 
 
-def check_breakout(t, o, h, l, c, v, ml, sl, hist, adx_val, m5_dir, rv, a14, res_l, sup, mir):
+def check_triple_macd_breakout(t, o, h, l, c, v, adx_val, m5_dir, rv, a14, res_l, sup, mir):
     cc, co, ch, cl = c[-2], o[-2], h[-2], l[-2]
     full = ch - cl
     body = abs(cc - co)
     if full == 0 or body < full * 0.55 or body < a14 * 0.85 or adx_val < 22.0:
-        return None
+        return None, False
+
+    m_fast, s_fast, h_fast = calc_macd_series(c[:-1], 5, 13, 4)
+    m_std, s_std, h_std = calc_macd_series(c[:-1], 12, 26, 9)
+    m_slow, s_slow, h_slow = calc_macd_series(c[:-1], 21, 55, 9)
+
+    fast_up = m_fast[-1] > s_fast[-1] and h_fast[-1] > h_fast[-2]
+    std_up = m_std[-1] > 0 and m_std[-1] > s_std[-1] and h_std[-1] > h_std[-2]
+    slow_up = m_slow[-1] > s_slow[-1] and h_slow[-1] >= 0
+
+    fast_dn = m_fast[-1] < s_fast[-1] and h_fast[-1] < h_fast[-2]
+    std_dn = m_std[-1] < 0 and m_std[-1] < s_std[-1] and h_std[-1] < h_std[-2]
+    slow_dn = m_slow[-1] < s_slow[-1] and h_slow[-1] <= 0
+
     has_v = sum(v[-20:]) > 0
     vol_ok = (not has_v) or (v[-2] >= sum(v[-15:-2]) / 13.0)
-    if cc > co and ml[-2] > 0 and ml[-2] > sl[-2] and hist[-2] > hist[-3] and 48 < rv < 76 and m5_dir != "DOWN":
+
+    if cc > co and 48 < rv < 77 and m5_dir != "DOWN":
         cands = [r[0] for r in res_l] + [m[0] for m in mir]
         for lvl in cands:
             if co <= lvl + a14 * 0.15 and cc > lvl + a14 * 0.25 and c[-3] <= lvl + a14 * 0.1:
-                pts = 3 + (1 if vol_ok else 0) + (1 if m5_dir == "UP" else 0)
-                return ("CALL", lvl, pts, "Пробой уровня + MACD")
-        if body > a14 * 1.3 and cc > h[-3]:
-            return ("CALL", h[-3], 2, "Импульс пробоя ATR")
-    if cc < co and ml[-2] < 0 and ml[-2] < sl[-2] and hist[-2] < hist[-3] and 24 < rv < 52 and m5_dir != "UP":
+                if fast_up and std_up and slow_up:
+                    pts = 4 + (1 if vol_ok else 0) + (1 if m5_dir == "UP" else 0)
+                    return ("CALL", lvl, pts, f"Пробой уровня {fp(t, lvl)} + 3x MACD (5/12/21) + Импульс"), False
+                else:
+                    return None, True
+        if body > a14 * 1.35 and cc > h[-3] and fast_up and std_up and slow_up:
+            return ("CALL", h[-3], 3, f"Импульс пробоя ATR + 3x MACD ({fp(t, h[-3])})"), False
+
+    if cc < co and 23 < rv < 52 and m5_dir != "UP":
         cands = [s[0] for s in sup] + [m[0] for m in mir]
         for lvl in cands:
             if co >= lvl - a14 * 0.15 and cc < lvl - a14 * 0.25 and c[-3] >= lvl - a14 * 0.1:
-                pts = 3 + (1 if vol_ok else 0) + (1 if m5_dir == "DOWN" else 0)
-                return ("PUT", lvl, pts, "Пробой уровня + MACD")
-        if body > a14 * 1.3 and cc < l[-3]:
-            return ("PUT", l[-3], 2, "Импульс пробоя ATR")
+                if fast_dn and std_dn and slow_dn:
+                    pts = 4 + (1 if vol_ok else 0) + (1 if m5_dir == "DOWN" else 0)
+                    return ("PUT", lvl, pts, f"Пробой уровня {fp(t, lvl)} + 3x MACD (5/12/21) + Импульс"), False
+                else:
+                    return None, True
+        if body > a14 * 1.35 and cc < l[-3] and fast_dn and std_dn and slow_dn:
+            return ("PUT", l[-3], 3, f"Импульс пробоя ATR + 3x MACD ({fp(t, l[-3])})"), False
+
+    return None, False
+
+
+def find_swing_pivots(h, l, order=4):
+    pivots = []
+    for i in range(order, len(h) - order):
+        if h[i] == max(h[i - order:i + order + 1]):
+            if not pivots or pivots[-1][0] == "L":
+                pivots.append(("H", i, h[i]))
+            elif h[i] > pivots[-1][2]:
+                pivots[-1] = ("H", i, h[i])
+        if l[i] == min(l[i - order:i + order + 1]):
+            if not pivots or pivots[-1][0] == "H":
+                pivots.append(("L", i, l[i]))
+            elif l[i] < pivots[-1][2]:
+                pivots[-1] = ("L", i, l[i])
+    return pivots
+
+
+def check_elliott_and_fibo_extension(t, h, l, c, rsi_arr, hist, a14, tol):
+    pivots = find_swing_pivots(h[:-1], l[:-1], order=4)
+    if len(pivots) < 4:
+        return None
+
+    p0, p1, p2, p3 = pivots[-4], pivots[-3], pivots[-2], pivots[-1]
+    cur = c[-2]
+
+    if p0[0] == "L" and p1[0] == "H" and p2[0] == "L" and p3[0] == "H":
+        w1 = p1[2] - p0[2]
+        w2_retr = p1[2] - p2[2]
+        w3 = p3[2] - p2[2]
+        if w1 > a14 * 1.2 and w3 > w1 * 1.05 and p2[2] > p0[2] and w2_retr <= w1 * 0.786:
+            w4_382 = p3[2] - w3 * 0.382
+            w4_500 = p3[2] - w3 * 0.500
+            ext_1272 = p2[2] + w1 * 1.272
+            ext_1618 = p2[2] + w1 * 1.618
+            if l[-2] <= w4_382 + tol and cur >= w4_500 - tol and cur > p1[2] and c[-2] > c[-3]:
+                if rsi_arr[-2] > 42 and hist[-2] > hist[-3]:
+                    desc = (
+                        f"Волна Эллиотта (4→5) + Фибо 38.2% ({fp(t, w4_382)}) "
+                        f"→ Цель Ext 1.618 ({fp(t, ext_1618)})"
+                    )
+                    return ("CALL", 3, desc, ext_1272, ext_1618)
+
+    if p0[0] == "H" and p1[0] == "L" and p2[0] == "H" and p3[0] == "L":
+        w1 = p0[2] - p1[2]
+        w2_retr = p2[2] - p1[2]
+        w3 = p2[2] - p3[2]
+        if w1 > a14 * 1.2 and w3 > w1 * 1.05 and p2[2] < p0[2] and w2_retr <= w1 * 0.786:
+            w4_382 = p3[2] + w3 * 0.382
+            w4_500 = p3[2] + w3 * 0.500
+            ext_1272 = p2[2] - w1 * 1.272
+            ext_1618 = p2[2] - w1 * 1.618
+            if h[-2] >= w4_382 - tol and cur <= w4_500 + tol and cur < p1[2] and c[-2] < c[-3]:
+                if rsi_arr[-2] < 58 and hist[-2] < hist[-3]:
+                    desc = (
+                        f"Волна Эллиотта (4→5) + Фибо 38.2% ({fp(t, w4_382)}) "
+                        f"→ Цель Ext 1.618 ({fp(t, ext_1618)})"
+                    )
+                    return ("PUT", 3, desc, ext_1272, ext_1618)
+
     return None
 
 
-def check_fibo_ote_macd0(h, l, c, ml, sl, hist, a14, is_up):
-    if len(h) < 50:
-        return False, False, ""
+def check_fibo_ote_and_ext_macd0(t, h, l, c, ml, sl, hist, rsi_arr, sk_now, a14, is_up):
+    if len(h) < 55:
+        return False, False, "", 0.0, 0.0
     if is_up:
-        hi = max(h[-28:-2])
-        hi_idx = len(h) - 28 + h[-28:-2].index(hi)
-        if hi_idx < len(h) - 20 or hi_idx < 20:
-            return False, False, ""
+        hi = max(h[-30:-2])
+        hi_idx = len(h) - 30 + h[-30:-2].index(hi)
+        if hi_idx < len(h) - 22 or hi_idx < 20:
+            return False, False, "", 0.0, 0.0
         lo = min(l[hi_idx - 20:hi_idx])
         imp = hi - lo
         if imp < a14 * 1.8:
-            return False, False, ""
+            return False, False, "", 0.0, 0.0
         f38, f61, f78 = hi - imp * 0.382, hi - imp * 0.618, hi - imp * 0.786
+        ext127 = lo + imp * 1.272
+        ext161 = lo + imp * 1.618
         in_fibo = (l[-2] <= f38 + a14 * 0.2) and (c[-2] >= f78 - a14 * 0.2)
-        zone = "OTE 61.8-78.6%" if l[-2] <= f61 else "38.2-61.8%"
-        macd_zero = (ml[-2] >= -a14 * 0.05) and (ml[-3] <= sl[-3] * 1.05 or hist[-2] > hist[-3]) and (hist[-2] > 0 or hist[-3] <= 0)
-        return in_fibo, (in_fibo and macd_zero), zone
+        zone = f"OTE 61.8-78.6% ({fp(t, f61)})" if l[-2] <= f61 else f"38.2-61.8% ({fp(t, f38)})"
+        macd_zero = (ml[-2] >= -a14 * 0.05) and (ml[-3] <= sl[-3] * 1.05 or hist[-2] > hist[-3])
+        ind_confirm = macd_zero and (30 <= rsi_arr[-2] <= 62) and (sk_now < 65)
+        return in_fibo, (in_fibo and ind_confirm), zone, ext127, ext161
     else:
-        lo = min(l[-28:-2])
-        lo_idx = len(l) - 28 + l[-28:-2].index(lo)
-        if lo_idx < len(l) - 20 or lo_idx < 20:
-            return False, False, ""
+        lo = min(l[-30:-2])
+        lo_idx = len(l) - 30 + l[-30:-2].index(lo)
+        if lo_idx < len(l) - 22 or lo_idx < 20:
+            return False, False, "", 0.0, 0.0
         hi = max(h[lo_idx - 20:lo_idx])
         imp = hi - lo
         if imp < a14 * 1.8:
-            return False, False, ""
+            return False, False, "", 0.0, 0.0
         f38, f61, f78 = lo + imp * 0.382, lo + imp * 0.618, lo + imp * 0.786
+        ext127 = hi - imp * 1.272
+        ext161 = hi - imp * 1.618
         in_fibo = (h[-2] >= f38 - a14 * 0.2) and (c[-2] <= f78 + a14 * 0.2)
-        zone = "OTE 61.8-78.6%" if h[-2] >= f61 else "38.2-61.8%"
-        macd_zero = (ml[-2] <= a14 * 0.05) and (ml[-3] >= sl[-3] * 1.05 or hist[-2] < hist[-3]) and (hist[-2] < 0 or hist[-3] >= 0)
-        return in_fibo, (in_fibo and macd_zero), zone
+        zone = f"OTE 61.8-78.6% ({fp(t, f61)})" if h[-2] >= f61 else f"38.2-61.8% ({fp(t, f38)})"
+        macd_zero = (ml[-2] <= a14 * 0.05) and (ml[-3] >= sl[-3] * 1.05 or hist[-2] < hist[-3])
+        ind_confirm = macd_zero and (38 <= rsi_arr[-2] <= 70) and (sk_now > 35)
+        return in_fibo, (in_fibo and ind_confirm), zone, ext127, ext161
 
 
 def check_vpvr_poc(h, l, c, v, tol):
@@ -604,7 +812,6 @@ def inc_blocked(reason):
         stats["blocked"][reason] = stats["blocked"].get(reason, 0) + 1
 
 
-# ================= МОДУЛЬ УМНОГО ИИ (ADAPTIVE AI ENGINE) =================
 def wilson_score(w, n):
     if n <= 0:
         return 0.0
@@ -625,36 +832,100 @@ def bucket_key_rsi(r):
     return "до 35 (перепродан)" if r < 35 else ("выше 65 (перекуплен)" if r > 65 else "35-65 (нейтральный)")
 
 
-def ai_evaluate_signal(pair_name, reasons, session_name, adx_val, rsi_val, base_score):
+def get_merged_ai_source():
+    with lock:
+        combos = {k: dict(v) for k, v in ai_memory.get("combos", {}).items()}
+        for k, v in stats.get("combos", {}).items():
+            if k not in combos:
+                combos[k] = dict(v)
+        profs = {k: dict(v) for k, v in ai_memory.get("param_profiles", {}).items()}
+        for k, v in stats.get("param_profiles", {}).items():
+            if k not in profs:
+                profs[k] = dict(v)
+        crits = {k: dict(v) for k, v in ai_memory.get("crit", {}).items()}
+        for k, v in stats.get("crit", {}).items():
+            if k not in crits:
+                crits[k] = dict(v)
+    return combos, profs, crits
+
+
+def get_combo_and_param_rank(combo_key, prof_key):
+    combos, profs, _ = get_merged_ai_source()
+
+    ranked_combos = []
+    for k, v in combos.items():
+        w, l = v.get("w", 0), v.get("l", 0)
+        tot = w + l
+        if tot >= 1:
+            ranked_combos.append((wilson_score(w, tot), round(100.0 * w / tot, 1), tot, w, l, k))
+    ranked_combos.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+
+    combo_rank_txt = "Новинка (ещё не встречалась в истории)"
+    for idx, item in enumerate(ranked_combos[:5], start=1):
+        if item[5] == combo_key:
+            combo_rank_txt = f"🏅 #{idx} место из ТОП-5 (WR {item[1]}%, {item[3]}+/{item[4]}-)"
+            break
+    else:
+        for idx, item in enumerate(ranked_combos[5:], start=6):
+            if item[5] == combo_key:
+                combo_rank_txt = f"📊 #{idx} место в базе (вне ТОП-5, WR {item[1]}%, {item[3]}+/{item[4]}-)"
+                break
+
+    ranked_profs = []
+    for k, v in profs.items():
+        w, l = v.get("w", 0), v.get("l", 0)
+        tot = w + l
+        if tot >= 1:
+            ranked_profs.append((wilson_score(w, tot), round(100.0 * w / tot, 1), tot, w, l, k))
+    ranked_profs.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+
+    prof_rank_txt = "Новый профиль параметров"
+    for idx, item in enumerate(ranked_profs[:5], start=1):
+        if item[5] == prof_key:
+            prof_rank_txt = f"🏅 #{idx} место из ТОП-5 (WR {item[1]}%, {item[3]}+/{item[4]}-)"
+            break
+    else:
+        for idx, item in enumerate(ranked_profs[5:], start=6):
+            if item[5] == prof_key:
+                prof_rank_txt = f"📊 #{idx} место в базе (вне ТОП-5, WR {item[1]}%, {item[3]}+/{item[4]}-)"
+                break
+
+    return combo_rank_txt, prof_rank_txt
+
+
+def ai_evaluate_signal(pair_name, reasons, session_name, adx_val, rsi_val, base_score, mtf_align):
     combo_key = " + ".join(sorted(set(r.split(" (")[0] for r in reasons)))
     adx_b = bucket_key_adx(adx_val)
     rsi_b = bucket_key_rsi(rsi_val)
+    combos_all, _, crit_map = get_merged_ai_source()
+    combo_rec = combos_all.get(combo_key, {})
+
     with lock:
-        combo_rec = dict(stats.get("combos", {}).get(combo_key, {}))
         pair_rec = dict(stats.get("buckets", {}).get("pair", {}).get(pair_name, {}))
         sess_rec = dict(stats.get("buckets", {}).get("session", {}).get(session_name, {}))
         adx_rec = dict(stats.get("buckets", {}).get("adx", {}).get(adx_b, {}))
         rsi_rec = dict(stats.get("buckets", {}).get("rsi", {}).get(rsi_b, {}))
-        crit_map = {k: dict(v) for k, v in stats.get("crit", {}).items()}
+
     delta = 0
     notes = []
     probs = []
     cw, cl = combo_rec.get("w", 0), combo_rec.get("l", 0)
-    if cw + cl >= 4:
+    if cw + cl >= 3:
         c_wr = cw / (cw + cl)
         probs.append(c_wr)
         if c_wr >= 0.65:
             delta += 1
-            notes.append(f"сильная связка ({round(c_wr * 100)}%)")
+            notes.append(f"топ-связка из памяти ИИ ({round(c_wr * 100)}%)")
         elif c_wr <= 0.38:
             delta -= 2
-            notes.append(f"слабая связка ({round(c_wr * 100)}%)")
+            notes.append(f"слабая связка в памяти ИИ ({round(c_wr * 100)}%)")
+
     crit_wrs = []
     for r in reasons:
         ck = r.split(" (")[0]
         rec = crit_map.get(ck, {})
         w, l = rec.get("w", 0), rec.get("l", 0)
-        if w + l >= 5:
+        if w + l >= 4:
             crit_wrs.append(w / (w + l))
     if crit_wrs:
         avg_crit = sum(crit_wrs) / len(crit_wrs)
@@ -665,6 +936,7 @@ def ai_evaluate_signal(pair_name, reasons, session_name, adx_val, rsi_val, base_
         elif avg_crit <= 0.40:
             delta -= 1
             notes.append(f"индикаторы в просадке ({round(avg_crit * 100)}%)")
+
     for label, rec in [("пара", pair_rec), ("сессия", sess_rec), ("ADX", adx_rec), ("RSI", rsi_rec)]:
         w, l = rec.get("w", 0), rec.get("l", 0)
         if w + l >= 5:
@@ -673,11 +945,17 @@ def ai_evaluate_signal(pair_name, reasons, session_name, adx_val, rsi_val, base_
             if wr <= 0.35:
                 delta -= 1
                 notes.append(f"риск по {label} ({round(wr * 100)}%)")
-    heur_prob = min(0.84, max(0.45, 0.48 + (base_score - 4) * 0.045 + (0.04 if adx_val >= 25 else 0.0)))
+
+    if mtf_align == 3:
+        delta += 1
+        notes.append("полное согласие M1+M3+M5")
+
+    heur_prob = min(0.86, max(0.45, 0.48 + (base_score - 4) * 0.042 + (0.04 if adx_val >= 25 else 0.0) + (0.04 if mtf_align == 3 else 0.0)))
     if probs:
         final_prob = round((sum(probs) / len(probs) * 0.65 + heur_prob * 0.35) * 100, 1)
     else:
         final_prob = round(heur_prob * 100, 1)
+
     if not notes:
         verdict = f"~{final_prob}% (накопление базы ИИ)"
     else:
@@ -686,14 +964,13 @@ def ai_evaluate_signal(pair_name, reasons, session_name, adx_val, rsi_val, base_
     return delta, final_prob, verdict
 
 
-# ================= АНАЛИЗ ПАРЫ =================
 def analyze_pair(t):
     try:
         data = fetch_candles(t)
         if not data:
             return None
         o, h, l, c, v, tm = data
-        if len(c) < 75:
+        if len(c) < 180:
             return None
         cur_price = c[-1]
         with lock:
@@ -711,55 +988,73 @@ def analyze_pair(t):
             soft = st["soft"]
             exp_cfg = st["exp"]
             ai_enabled = st["ai_boost"]
-        trs = [max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])) for i in range(len(c) - 15, len(c) - 1)]
+
+        o1, h1, l1, c1, v1 = o[:-1], h[:-1], l[:-1], c[:-1], v[:-1]
+        o3, h3, l3, c3, v3 = resample_candles(o1, h1, l1, c1, v1, 3)
+        o5, h5, l5, c5, v5 = resample_candles(o1, h1, l1, c1, v1, 5)
+
+        mtf_m1 = analyze_timeframe_snapshot(o1, h1, l1, c1, "M1")
+        mtf_m3 = analyze_timeframe_snapshot(o3, h3, l3, c3, "M3")
+        mtf_m5 = analyze_timeframe_snapshot(o5, h5, l5, c5, "M5")
+        m3_dir = mtf_m3["dir"]
+        m5_dir = mtf_m5["dir"]
+
+        trs = [max(h1[i] - l1[i], abs(h1[i] - c1[i - 1]), abs(l1[i] - c1[i - 1])) for i in range(len(c1) - 14, len(c1))]
         a14 = sum(trs) / len(trs)
         if a14 <= 0:
             inc_blocked("Низкий ATR")
             return None
-        adx_val = calc_adx(h[:-1], l[:-1], c[:-1])
-        m5_dir = get_m5_trend(c[:-1])
+
+        adx_val = mtf_m1["adx"]
         sess_name, sess_exp, is_active_sess = get_session_info()
-        e9 = calc_ema_series(c[:-1], 9)
-        e21 = calc_ema_series(c[:-1], 21)
-        e50 = calc_ema_series(c[:-1], 50)
-        e12 = calc_ema_series(c[:-1], 12)
-        e26 = calc_ema_series(c[:-1], 26)
-        ml = [e12[i] - e26[i] for i in range(len(e12))]
-        sl = calc_ema_series(ml, 9)
-        hist = [ml[i] - sl[i] for i in range(len(ml))]
-        rsi_arr = wilder_rsi(c[:-1], 14)
+        e9 = calc_ema_series(c1, 9)
+        e21 = calc_ema_series(c1, 21)
+        e50 = calc_ema_series(c1, 50)
+        ml, sl, hist = calc_macd_series(c1, 12, 26, 9)
+        rsi_arr = wilder_rsi(c1, 14)
         rv = round(rsi_arr[-1], 1)
-        sk_now, sk_prev = calc_stoch(h[:-1], l[:-1], c[:-1])
-        bb_u, bb_m, bb_l = calc_bb(c[:-1])
+        sk_now, sk_prev = calc_stoch(h1, l1, c1)
+        bb_u, bb_m, bb_l = calc_bb(c1)
         tol = a14 * 0.45
-        sup, res_l, mir = get_strong_levels(t, h[:-1], l[:-1], c[:-1], v[:-1], tol)
+
+        sup, res_l, mir = get_strong_levels(t, h1, l1, c1, v1, tol)
         pa_dir, pa_name = check_pa(o, h, l, c, a14)
-        div_dir = check_divergence(o[:-1], h[:-1], l[:-1], c[:-1], rsi_arr, hist)
-        brk = check_breakout(t, o, h, l, c, v, ml, sl, hist, adx_val, m5_dir, rv, a14, res_l, sup, mir)
+        div_dir = check_divergence(o1, h1, l1, c1, rsi_arr, hist)
+        brk, false_brk = check_triple_macd_breakout(t, o, h, l, c, v, adx_val, m5_dir, rv, a14, res_l, sup, mir)
+        if false_brk:
+            inc_blocked("Ложный пробой (3x MACD)")
         poc = check_vpvr_poc(h, l, c, v, tol)
-        if mode == "ALL" and adx_val < (14.5 if soft else 18.0) and not brk and not pa_dir:
+        ew_res = check_elliott_and_fibo_extension(t, h, l, c, rsi_arr, hist, a14, tol)
+
+        if mode == "ALL" and adx_val < (14.5 if soft else 18.0) and not brk and not pa_dir and not ew_res:
             inc_blocked("ADX Флет")
             return None
+
         score_call, score_put = 0, 0
         reasons_call, reasons_put = [], []
+        anchors_call, anchors_put = [], []
+        fibo_targets = {"CALL": None, "PUT": None}
         strat_hits = {"CALL": set(), "PUT": set()}
 
-        # 1. TREND (EMA Веер + ADX + M5)
         if e9[-1] > e21[-1] > e50[-1] and c[-2] > e9[-1] and adx_val >= 20:
-            pts = 3 + (1 if m5_dir == "UP" else 0)
+            pts = 3 + (1 if m5_dir == "UP" else 0) + (1 if m3_dir == "UP" else 0)
             score_call += pts
             reasons_call.append(f"EMA Веер вверх (ADX {adx_val})")
+            anchors_call.append(f"Динамическая опора EMA9 ({fp(t, e9[-1])}) / EMA21 ({fp(t, e21[-1])})")
             strat_hits["CALL"].add("TREND")
         if e9[-1] < e21[-1] < e50[-1] and c[-2] < e9[-1] and adx_val >= 20:
-            pts = 3 + (1 if m5_dir == "DOWN" else 0)
+            pts = 3 + (1 if m5_dir == "DOWN" else 0) + (1 if m3_dir == "DOWN" else 0)
             score_put += pts
             reasons_put.append(f"EMA Веер вниз (ADX {adx_val})")
+            anchors_put.append(f"Динамическое сопротивление EMA9 ({fp(t, e9[-1])}) / EMA21 ({fp(t, e21[-1])})")
             strat_hits["PUT"].add("TREND")
 
-        # 2. LEVELS (S/R + Круглые + BB)
-        near_sup = any(abs(l[-2] - s[0]) <= tol and c[-2] > s[0] for s in sup + mir)
-        near_res = any(abs(h[-2] - r[0]) <= tol and c[-2] < r[0] for r in res_l + mir)
+        matched_sup = [s[0] for s in sup + mir if abs(l[-2] - s[0]) <= tol and c[-2] > s[0]]
+        matched_res = [r[0] for r in res_l + mir if abs(h[-2] - r[0]) <= tol and c[-2] < r[0]]
+        near_sup = len(matched_sup) > 0
+        near_res = len(matched_res) > 0
         rnd_ok, rnd_val = is_round_number(t, c[-2], tol)
+
         if near_sup or l[-2] <= bb_l:
             pts = 2 + (1 if near_sup else 0) + (1 if l[-2] <= bb_l else 0) + (1 if rnd_ok else 0)
             score_call += pts
@@ -767,7 +1062,14 @@ def analyze_pair(t):
             if rnd_ok:
                 lbl += f" + Круглый {fp(t, rnd_val)}"
             reasons_call.append(lbl)
+            if near_sup:
+                anchors_call.append(f"Зона поддержки S/R {fp(t, matched_sup[0])}")
+            if l[-2] <= bb_l:
+                anchors_call.append(f"Нижняя граница Bollinger ({fp(t, bb_l)})")
+            if rnd_ok:
+                anchors_call.append(f"Психологический круглый уровень {fp(t, rnd_val)}")
             strat_hits["CALL"].add("LEVELS")
+
         if near_res or h[-2] >= bb_u:
             pts = 2 + (1 if near_res else 0) + (1 if h[-2] >= bb_u else 0) + (1 if rnd_ok else 0)
             score_put += pts
@@ -775,68 +1077,95 @@ def analyze_pair(t):
             if rnd_ok:
                 lbl += f" + Круглый {fp(t, rnd_val)}"
             reasons_put.append(lbl)
+            if near_res:
+                anchors_put.append(f"Зона сопротивления S/R {fp(t, matched_res[0])}")
+            if h[-2] >= bb_u:
+                anchors_put.append(f"Верхняя граница Bollinger ({fp(t, bb_u)})")
+            if rnd_ok:
+                anchors_put.append(f"Психологический круглый уровень {fp(t, rnd_val)}")
             strat_hits["PUT"].add("LEVELS")
 
-        # 3. BREAKOUT
         if brk:
             b_dir, b_lvl, b_pts, b_lbl = brk
             if b_dir == "CALL":
                 score_call += b_pts
-                reasons_call.append(f"{b_lbl} ({fp(t, b_lvl)})")
+                reasons_call.append(b_lbl)
+                anchors_call.append(f"Подтверждённый 3x MACD пробой уровня {fp(t, b_lvl)}")
                 strat_hits["CALL"].add("BREAK")
             else:
                 score_put += b_pts
-                reasons_put.append(f"{b_lbl} ({fp(t, b_lvl)})")
+                reasons_put.append(b_lbl)
+                anchors_put.append(f"Подтверждённый 3x MACD пробой уровня {fp(t, b_lvl)}")
                 strat_hits["PUT"].add("BREAK")
 
-        # 4. MACD ZERO + FIBO OTE
-        f_up, m0_up, z_up = check_fibo_ote_macd0(h, l, c, ml, sl, hist, a14, True)
-        f_dn, m0_dn, z_dn = check_fibo_ote_macd0(h, l, c, ml, sl, hist, a14, False)
+        f_up, m0_up, z_up, ext127_u, ext161_u = check_fibo_ote_and_ext_macd0(t, h, l, c, ml, sl, hist, rsi_arr, sk_now, a14, True)
+        f_dn, m0_dn, z_dn, ext127_d, ext161_d = check_fibo_ote_and_ext_macd0(t, h, l, c, ml, sl, hist, rsi_arr, sk_now, a14, False)
         if f_up:
             score_call += 3 if m0_up else 1
-            reasons_call.append(f"Фибо {z_up}" + (" + MACD Zero" if m0_up else ""))
+            reasons_call.append(f"Фибо {z_up}" + (" + MACD0/RSI/Stoch" if m0_up else ""))
+            anchors_call.append(f"Сетка коррекции Фибо {z_up} (цели Ext 1.272: {fp(t, ext127_u)} / 1.618: {fp(t, ext161_u)})")
+            fibo_targets["CALL"] = f"Ext 1.272: {fp(t, ext127_u)} | Ext 1.618: {fp(t, ext161_u)}"
             if m0_up:
                 strat_hits["CALL"].add("MACD0")
         if f_dn:
             score_put += 3 if m0_dn else 1
-            reasons_put.append(f"Фибо {z_dn}" + (" + MACD Zero" if m0_dn else ""))
+            reasons_put.append(f"Фибо {z_dn}" + (" + MACD0/RSI/Stoch" if m0_dn else ""))
+            anchors_put.append(f"Сетка коррекции Фибо {z_dn} (цели Ext 1.272: {fp(t, ext127_d)} / 1.618: {fp(t, ext161_d)})")
+            fibo_targets["PUT"] = f"Ext 1.272: {fp(t, ext127_d)} | Ext 1.618: {fp(t, ext161_d)}"
             if m0_dn:
                 strat_hits["PUT"].add("MACD0")
 
-        # 5. VPVR POC
+        if ew_res:
+            ew_dir, ew_pts, ew_desc, ew_127, ew_161 = ew_res
+            if ew_dir == "CALL":
+                score_call += ew_pts
+                reasons_call.append(ew_desc)
+                anchors_call.append(f"Волновая опора Эллиотта (завершение волны 4) → цель Ext 1.618 ({fp(t, ew_161)})")
+                fibo_targets["CALL"] = f"Ext 1.272: {fp(t, ew_127)} | Ext 1.618: {fp(t, ew_161)}"
+                strat_hits["CALL"].add("ELLIOTT")
+            else:
+                score_put += ew_pts
+                reasons_put.append(ew_desc)
+                anchors_put.append(f"Волновая опора Эллиотта (завершение волны 4) → цель Ext 1.618 ({fp(t, ew_161)})")
+                fibo_targets["PUT"] = f"Ext 1.272: {fp(t, ew_127)} | Ext 1.618: {fp(t, ew_161)}"
+                strat_hits["PUT"].add("ELLIOTT")
+
         if poc:
             if c[-2] > o[-2] and l[-2] <= poc:
                 score_call += 2
                 reasons_call.append(f"Поддержка VPVR POC ({fp(t, poc)})")
+                anchors_call.append(f"Объёмный кластер максимальной проторговки POC {fp(t, poc)}")
                 strat_hits["CALL"].add("VPVR")
             elif c[-2] < o[-2] and h[-2] >= poc:
                 score_put += 2
                 reasons_put.append(f"Сопротивление VPVR POC ({fp(t, poc)})")
+                anchors_put.append(f"Объёмный кластер максимальной проторговки POC {fp(t, poc)}")
                 strat_hits["PUT"].add("VPVR")
 
-        # 6. PRICE ACTION + STOCH
         if pa_dir == "CALL":
             pts = 2 + (1 if sk_now < 35 and sk_now > sk_prev else 0)
             score_call += pts
             reasons_call.append(f"{pa_name}" + (" + Stoch разворот" if pts == 3 else ""))
+            anchors_call.append(f"Свечной паттерн «{pa_name}» от минимума {fp(t, l[-2])}")
             strat_hits["CALL"].add("PA")
         elif pa_dir == "PUT":
             pts = 2 + (1 if sk_now > 65 and sk_now < sk_prev else 0)
             score_put += pts
             reasons_put.append(f"{pa_name}" + (" + Stoch разворот" if pts == 3 else ""))
+            anchors_put.append(f"Свечной паттерн «{pa_name}» от максимума {fp(t, h[-2])}")
             strat_hits["PUT"].add("PA")
 
-        # 7. DIVERGENCE
         if div_dir == "CALL":
             score_call += 3
             reasons_call.append("Бычья дивергенция RSI/MACD")
+            anchors_call.append(f"Расхождение минимума цены ({fp(t, l[-2])}) с осцилляторами RSI/MACD")
             strat_hits["CALL"].add("DIV")
         elif div_dir == "PUT":
             score_put += 3
             reasons_put.append("Медвежья дивергенция RSI/MACD")
+            anchors_put.append(f"Расхождение максимума цены ({fp(t, h[-2])}) с осцилляторами RSI/MACD")
             strat_hits["PUT"].add("DIV")
 
-        # Бонус RSI
         if rv <= 32:
             score_call += 1
             reasons_call.append(f"RSI перепродан ({rv})")
@@ -848,25 +1177,39 @@ def analyze_pair(t):
             direction = "CALL"
             score = score_call
             reasons = reasons_call
+            anchors = anchors_call
         elif score_put > score_call and score_put > 0:
             direction = "PUT"
             score = score_put
             reasons = reasons_put
+            anchors = anchors_put
         else:
             return None
 
         if mode != "ALL" and mode not in strat_hits[direction]:
             return None
 
+        target_tf_dir = "UP" if direction == "CALL" else "DOWN"
+        mtf_dirs = [mtf_m1["dir"], m3_dir, m5_dir]
+        mtf_align = sum(1 for d in mtf_dirs if d == target_tf_dir)
+        mtf_against = sum(1 for d in mtf_dirs if d != "NEUTRAL" and d != target_tf_dir)
+
+        if mtf_align == 3:
+            score += 2
+            reasons.append("Консенсус M1+M3+M5 (3/3)")
+        elif mtf_align == 2 and mtf_against == 0:
+            score += 1
+            reasons.append("Поддержка MTF (2/3)")
+
         if not soft and mode == "ALL":
-            if direction == "CALL" and m5_dir == "DOWN" and "DIV" not in strat_hits["CALL"]:
-                inc_blocked("Против M5")
+            if direction == "CALL" and (m5_dir == "DOWN" or (m3_dir == "DOWN" and m5_dir == "NEUTRAL")) and "DIV" not in strat_hits["CALL"] and "ELLIOTT" not in strat_hits["CALL"]:
+                inc_blocked("Против MTF (M3/M5)")
                 return None
-            if direction == "PUT" and m5_dir == "UP" and "DIV" not in strat_hits["PUT"]:
-                inc_blocked("Против M5")
+            if direction == "PUT" and (m5_dir == "UP" or (m3_dir == "UP" and m5_dir == "NEUTRAL")) and "DIV" not in strat_hits["PUT"] and "ELLIOTT" not in strat_hits["PUT"]:
+                inc_blocked("Против MTF (M3/M5)")
                 return None
 
-        ai_delta, ai_prob, ai_verdict = ai_evaluate_signal(PAIRS[t], reasons, sess_name, adx_val, rv, score)
+        ai_delta, ai_prob, ai_verdict = ai_evaluate_signal(PAIRS[t], reasons, sess_name, adx_val, rv, score, mtf_align)
         if ai_enabled:
             score = max(1, score + ai_delta)
 
@@ -877,17 +1220,24 @@ def analyze_pair(t):
             inc_blocked("Слабый балл")
             return None
 
-        with lock:
-            seen[t] = candle_ts
-
         if exp_cfg == "AUTO":
             exp_min = sess_exp
             if "BREAK" in strat_hits[direction]:
                 exp_min = 2
-            elif "DIV" in strat_hits[direction] or "LEVELS" in strat_hits[direction]:
+            elif "DIV" in strat_hits[direction] or "LEVELS" in strat_hits[direction] or "ELLIOTT" in strat_hits[direction]:
                 exp_min = max(exp_min, 3)
         else:
             exp_min = int(exp_cfg)
+
+        combo_key = " + ".join(sorted(set(r.split(" (")[0] for r in reasons)))
+        prof_key = f"{PAIRS[t]} | {sess_name} | {exp_min}м | ADX {bucket_key_adx(adx_val)}"
+        combo_rank, prof_rank = get_combo_and_param_rank(combo_key, prof_key)
+
+        if not anchors:
+            anchors.append(f"Текущий ценовой импульс закрытия свечи {fp(t, c[-2])}")
+
+        with lock:
+            seen[t] = candle_ts
 
         return {
             "pair": t,
@@ -900,7 +1250,16 @@ def analyze_pair(t):
             "ai_verdict": ai_verdict,
             "adx": adx_val,
             "rsi": rv,
+            "m3": m3_dir,
             "m5": m5_dir,
+            "mtf_summaries": [mtf_m1["summary"], mtf_m3["summary"], mtf_m5["summary"]],
+            "mtf_align": mtf_align,
+            "anchors": anchors,
+            "fibo_target": fibo_targets[direction],
+            "combo_key": combo_key,
+            "prof_key": prof_key,
+            "combo_rank": combo_rank,
+            "prof_rank": prof_rank,
             "session": sess_name,
             "reasons": reasons,
             "strats": sorted(list(strat_hits[direction])),
@@ -913,7 +1272,6 @@ def analyze_pair(t):
         return None
 
 
-# ================= УЧЕТ СДЕЛОК И САМООБУЧЕНИЕ =================
 def register_trade(sig):
     tid = f"{sig['pair']}_{sig['ts']}"
     with lock:
@@ -956,18 +1314,36 @@ def record_outcome(tr, close_price, is_win, is_draw):
                     c_rec["w"] += 1
                 else:
                     c_rec["l"] += 1
-            combo_key = " + ".join(sorted(set(r.split(" (")[0] for r in tr["reasons"])))
+
+                ai_c = ai_memory["crit"].setdefault(clean_r, {"w": 0, "l": 0})
+                if is_win:
+                    ai_c["w"] += 1
+                else:
+                    ai_c["l"] += 1
+
+            combo_key = tr.get("combo_key") or " + ".join(sorted(set(r.split(" (")[0] for r in tr["reasons"])))
             cb_rec = stats["combos"].setdefault(combo_key, {"w": 0, "l": 0})
+            ai_cb = ai_memory["combos"].setdefault(combo_key, {"w": 0, "l": 0})
             if is_win:
                 cb_rec["w"] += 1
+                ai_cb["w"] += 1
             else:
                 cb_rec["l"] += 1
-            prof_key = f"{p_name} | {tr['session']} | {tr['exp']}м | ADX {bucket_key_adx(tr['adx'])}"
+                ai_cb["l"] += 1
+
+            prof_key = tr.get("prof_key") or f"{p_name} | {tr['session']} | {tr['exp']}м | ADX {bucket_key_adx(tr['adx'])}"
             pr_rec = stats["param_profiles"].setdefault(prof_key, {"w": 0, "l": 0})
+            ai_pr = ai_memory["param_profiles"].setdefault(prof_key, {"w": 0, "l": 0})
             if is_win:
                 pr_rec["w"] += 1
+                ai_pr["w"] += 1
             else:
                 pr_rec["l"] += 1
+                ai_pr["l"] += 1
+
+            ai_memory["total_learned_trades"] = ai_memory.get("total_learned_trades", 0) + 1
+            ai_memory["last_updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
             b_map = {
                 "score": bucket_key_score(tr["score"]),
                 "adx": bucket_key_adx(tr["adx"]),
@@ -975,6 +1351,7 @@ def record_outcome(tr, close_price, is_win, is_draw):
                 "session": tr["session"],
                 "exp": f"{tr['exp']} мин",
                 "pair": p_name,
+                "mtf": f"Согласие {tr.get('mtf_align', 1)}/3 ТФ",
             }
             for b_cat, b_val in b_map.items():
                 rec = stats["buckets"].setdefault(b_cat, {}).setdefault(b_val, {"w": 0, "l": 0})
@@ -982,8 +1359,9 @@ def record_outcome(tr, close_price, is_win, is_draw):
                     rec["w"] += 1
                 else:
                     rec["l"] += 1
+
         stats["history"].append({
-            "time": datetime.now().strftime("%H:%M:%S"),
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "pair": p_name,
             "dir": tr["dir"],
             "entry": tr["entry"],
@@ -993,8 +1371,10 @@ def record_outcome(tr, close_price, is_win, is_draw):
             "score": tr["score"],
             "exp": tr["exp"],
         })
-        stats["history"] = stats["history"][-200:]
+        stats["history"] = stats["history"][-2500:]
     save_stats()
+    save_ai_memory()
+
     icon = "⚪ ВОЗВРАТ" if is_draw else ("✅ ПЛЮС (+)" if is_win else "❌ МИНУС (-)")
     arrow = "🟢 CALL" if tr["dir"] == "CALL" else "🔴 PUT"
     msg = (
@@ -1010,28 +1390,36 @@ def format_signal_msg(sig):
     arrow = "🟢 ВВЕРХ (CALL)" if sig["dir"] == "CALL" else "🔴 ВНИЗ (PUT)"
     stars = "🔥" * min(5, max(1, sig["score"] // 2))
     reasons_txt = "\n".join([f"  • {esc(r)}" for r in sig["reasons"]])
+    anchors_txt = "\n".join([f"  📍 {esc(a)}" for a in sig.get("anchors", [])])
+    mtf_txt = "\n".join([f"  ⏱ {esc(m)}" for m in sig.get("mtf_summaries", [])])
+    fibo_line = f"\n📐 Цели Фибо-расширения: {esc(sig['fibo_target'])}" if sig.get("fibo_target") else ""
+
     return (
         f"🚨 ТОРГОВЫЙ СИГНАЛ {stars}\n\n"
         f"💱 Пара: {esc(sig['pair_name'])}\n"
         f"🧭 Направление: {arrow}\n"
-        f"💰 Цена входа: {fp(sig['pair'], sig['entry'])}\n"
-        f"⏳ Экспирация: {sig['exp']} мин\n"
-        f"📊 Сила сигнала: {sig['score']} баллов\n"
-        f"🤖 Вердикт ИИ: {esc(sig.get('ai_verdict', 'Расчёт...'))}\n"
-        f"📈 Контекст: ADX {sig['adx']} | RSI {sig['rsi']} | M5: {sig['m5']}\n"
-        f"🌍 Сессия: {esc(sig['session'])}\n\n"
-        f"🧩 Факторы входа:\n{reasons_txt}"
+        f"💰 Цена входа: <b>{fp(sig['pair'], sig['entry'])}</b>\n"
+        f"⏳ Экспирация: {sig['exp']} мин | Сила: {sig['score']} б.\n"
+        f"🌍 Сессия: {esc(sig['session'])}{fibo_line}\n\n"
+        f"🎯 <b>На что опирается цена входа:</b>\n{anchors_txt}\n\n"
+        f"📊 <b>Сравнение 3 таймфреймов (M1 / M3 / M5):</b>\n{mtf_txt}\n\n"
+        f"🏆 <b>Исторический рейтинг (ТОП 1–5):</b>\n"
+        f"  • Связка: {esc(sig.get('combo_rank', 'Расчёт...'))}\n"
+        f"  • Параметры: {esc(sig.get('prof_rank', 'Расчёт...'))}\n"
+        f"  • Вердикт ИИ: {esc(sig.get('ai_verdict', 'Расчёт...'))}\n\n"
+        f"🧩 <b>Факторы входа:</b>\n{reasons_txt}"
     )
 
 
-# ================= ОТЧЕТЫ С ИИ-АНАЛИТИКОЙ =================
 def build_stats_report():
     with lock:
         wins_copy = dict(stats.get("wins", {}))
         losses_copy = dict(stats.get("losses", {}))
         blocked_copy = dict(stats.get("blocked", {}))
-        hist_copy = list(stats.get("history", [])[-5:])
+        hist_copy = list(stats.get("history", [])[-7:])
+        hist_len = len(stats.get("history", []))
         is_soft = st["soft"]
+        ai_learned = ai_memory.get("total_learned_trades", 0)
     w_tot = sum(wins_copy.values())
     l_tot = sum(losses_copy.values())
     tot = w_tot + l_tot
@@ -1039,7 +1427,8 @@ def build_stats_report():
     lines = [
         "📈 ОБЩАЯ СТАТИСТИКА БОТА\n",
         f"✅ Плюсов: {w_tot} | ❌ Минусов: {l_tot} | Всего: {tot}",
-        f"🎯 Общий винрейт: {wr}%\n",
+        f"🎯 Общий винрейт: {wr}%",
+        f"🗄 Записей в архиве истории: {hist_len} (лимит 2500) | База ИИ: {ai_learned} сд.\n",
         "💱 По валютным парам:"
     ]
     all_p = set(list(wins_copy.keys()) + list(losses_copy.keys()))
@@ -1058,7 +1447,7 @@ def build_stats_report():
     for k, v in blocked_copy.items():
         lines.append(f"  • {esc(k)}: {v}")
     if hist_copy:
-        lines.append("\n🕒 Последние 5 сделок:")
+        lines.append("\n🕒 Последние 7 сделок:")
         for h in hist_copy[::-1]:
             ic = "✅" if h["res"] == "WIN" else ("❌" if h["res"] == "LOSS" else "⚪")
             lines.append(f"  {ic} [{esc(h['time'])}] {esc(h['pair'])} {esc(h['dir'])} ({h['pips']:+.1f} п.)")
@@ -1080,45 +1469,49 @@ def build_stats_report():
 
 
 def build_top_combos_report():
+    combos_copy, profs_copy, crit_copy = get_merged_ai_source()
     with lock:
-        combos_copy = {k: dict(v) for k, v in stats.get("combos", {}).items()}
-        profs_copy = {k: dict(v) for k, v in stats.get("param_profiles", {}).items()}
-        crit_copy = {k: dict(v) for k, v in stats.get("crit", {}).items()}
-    lines = ["🏆 ТОП СВЯЗКИ ИНДИКАТОРОВ И ПРОФИЛИ\n"]
+        ai_learned = ai_memory.get("total_learned_trades", 0)
+    lines = [
+        "🏆 ТОП СВЯЗКИ ИНДИКАТОРОВ И ПРОФИЛИ (РЕЙТИНГ 1–5)",
+        f"🧠 Долгосрочная несгораемая память ИИ: {ai_learned} обученных сделок\n"
+    ]
     combos = []
     for k, v in combos_copy.items():
         w, l = v.get("w", 0), v.get("l", 0)
         tot = w + l
         if tot >= 1:
             combos.append((wilson_score(w, tot), round(100.0 * w / tot, 1), tot, w, l, k))
-    combos.sort(key=lambda x: (x[0], x[2]), reverse=True)
-    lines.append("🔗 Лучшие комбинации факторов (по надёжности):")
+    combos.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    lines.append("🔗 ТОП-5 связок факторов (по надёжности и проходимости):")
     if not combos:
         lines.append("  Недостаточно данных. Дождитесь закрытия первых сделок.")
     else:
-        for _, wr, tot, w, l, k in combos[:8]:
-            lines.append(f"  • {wr}% ({w}+/{l}-) — {esc(k)}")
+        for idx, (_, wr, tot, w, l, k) in enumerate(combos[:5], start=1):
+            lines.append(f"  #{idx} | {wr}% ({w}+/{l}-) — {esc(k)}")
+
     profs = []
     for k, v in profs_copy.items():
         w, l = v.get("w", 0), v.get("l", 0)
         tot = w + l
         if tot >= 1:
             profs.append((wilson_score(w, tot), round(100.0 * w / tot, 1), tot, w, l, k))
-    profs.sort(key=lambda x: (x[0], x[2]), reverse=True)
-    lines.append("\n⚙ Лучшие профили параметров:")
+    profs.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    lines.append("\n⚙ ТОП-5 профилей параметров:")
     if not profs:
         lines.append("  Недостаточно данных.")
     else:
-        for _, wr, tot, w, l, k in profs[:8]:
-            lines.append(f"  • {wr}% ({w}+/{l}-) — {esc(k)}")
-    lines.append("\n🤖 ИИ-ОПТИМИЗАТОР ПРИВЯЗОК:")
+        for idx, (_, wr, tot, w, l, k) in enumerate(profs[:5], start=1):
+            lines.append(f"  #{idx} | {wr}% ({w}+/{l}-) — {esc(k)}")
+
+    lines.append("\n🤖 ИИ-ОПТИМИЗАТОР ПРИВЯЗОК (ИЗ ПОСТОЯННОЙ ПАМЯТИ):")
     if not combos:
-        lines.append("  • После первых закрытых сделок ИИ сформирует эталонную связку и отсеет токсичные сигналы.")
+        lines.append("  • После первых закрытых сделок ИИ сформирует эталонную связку и сохранит её навсегда.")
     else:
         top_c = combos[0]
-        lines.append(f"  • Эталонная связка: {esc(top_c[5])} (WR {top_c[1]}%, сделок: {top_c[2]}).")
+        lines.append(f"  • Эталонная связка #1: {esc(top_c[5])} (WR {top_c[1]}%, сделок: {top_c[2]}).")
         if profs:
-            lines.append(f"  • Лучшая среда для входа: {esc(profs[0][5])}.")
+            lines.append(f"  • Лучшая среда для входа #1: {esc(profs[0][5])}.")
         bad_crits = [
             (round(100.0 * v["w"] / (v["w"] + v["l"]), 1), v["w"] + v["l"], k)
             for k, v in crit_copy.items()
@@ -1138,6 +1531,7 @@ def build_audit_report():
         }
     lines = ["🧠 УМНЫЙ АУДИТ ПО БАКЕТАМ\n"]
     titles = {
+        "mtf": "⏱ По согласию таймфреймов (M1/M3/M5)",
         "score": "📊 По силе сигнала (баллы)",
         "adx": "📈 По силе тренда (ADX)",
         "rsi": "🌡 По зонам RSI",
@@ -1230,7 +1624,7 @@ def scan_once(manual=False):
             register_trade(sig)
             send(format_signal_msg(sig))
     elif manual:
-        send("🔍 Сканирование завершено.\nПодходящих точек входа по текущим фильтрам сейчас нет.")
+        send("🔍 Сканирование завершено.\nПодходящих точек входа по текущим фильтрам и MTF (1/3/5) сейчас нет.")
 
 
 def cleanup_stale_trades():
@@ -1273,7 +1667,6 @@ def scanner_loop():
         time.sleep(12)
 
 
-# ================= ОБРАБОТКА КОМАНД TELEGRAM =================
 def handle_message(msg):
     text = msg.get("text", "")
     mid = msg.get("message_id")
@@ -1290,12 +1683,13 @@ def handle_message(msg):
             last_p = st["price"]
             err_cnt = st["err"]
             tot_tr = sum(stats["wins"].values()) + sum(stats["losses"].values())
+            ai_mem_cnt = ai_memory.get("total_learned_trades", 0)
         status_txt = (
             f"🤖 ТОРГОВЫЙ БОТ ГОТОВ К РАБОТЕ\n\n"
             f"📡 Автопоиск: {'🟢 ВКЛЮЧЕН' if is_run else '⏸ НА ПАУЗЕ'}\n"
             f"🎯 Стратегия: {esc(mode_lbl)}\n"
-            f"🎛 Фильтр: {'Мягкий (от 4 б.)' if is_soft else 'Строгий (от 6 б. + M5)'}\n"
-            f"🧠 ИИ-коррекция весов: {'🟢 ВКЛ' if is_ai else '⚪ ВЫКЛ'} (база: {tot_tr} сд.)\n"
+            f"🎛 Фильтр: {'Мягкий (от 4 б.)' if is_soft else 'Строгий (от 6 б. + MTF 1/3/5)'}\n"
+            f"🧠 ИИ-коррекция весов: {'🟢 ВКЛ' if is_ai else '⚪ ВЫКЛ'} (текущ.: {tot_tr} | пост. память: {ai_mem_cnt} сд.)\n"
             f"⏳ Экспирация: {exp_val if exp_val == 'AUTO' else str(exp_val) + ' мин'}\n"
             f"💱 Активных пар: {p_cnt} из {len(PAIRS)}\n"
             f"📌 Открытых сделок: {a_cnt}\n"
@@ -1308,14 +1702,14 @@ def handle_message(msg):
         with lock:
             st["run"] = True
             save_config()
-        send("▶️ Автопоиск сигналов ЗАПУЩЕН!\nСканирую рынок каждые 12 секунд.", mid)
+        send("▶️ Автопоиск сигналов ЗАПУЩЕН!\nСканирую рынок (M1 / M3 / M5) каждые 12 секунд.", mid)
     elif text == "⏸ Пауза":
         with lock:
             st["run"] = False
             save_config()
         send("⏸ Автопоиск сигналов ПРИОСТАНОВЛЕН.\nОткрытые сделки продолжат отслеживаться до закрытия.", mid)
     elif text == "🔍 Поиск сигналов":
-        send("🔍 Запускаю внеочередное сканирование выбранных пар...", mid)
+        send("🔍 Запускаю внеочередное сканирование (M1 / M3 / M5) выбранных пар...", mid)
         threading.Thread(target=scan_once, args=(True,), daemon=True).start()
     elif text == "🎯 Стратегия":
         send("🎯 Выберите режим стратегии:", mid, inline=kb_strat())
@@ -1324,14 +1718,14 @@ def handle_message(msg):
             st["soft"] = not st["soft"]
             is_soft = st["soft"]
             save_config()
-        mode_lbl = "Мягкий (больше сигналов, порог 4 балла)" if is_soft else "Строгий (высокая точность, порог 6 баллов + тренд M5)"
+        mode_lbl = "Мягкий (больше сигналов, порог 4 балла)" if is_soft else "Строгий (высокая точность, порог 6 баллов + MTF M3/M5)"
         send(f"🎛 Режим фильтра переключен на: {mode_lbl}", mid)
     elif text == "🤖 ИИ-Фильтр: ВКЛ" or text == "🤖 ИИ-Фильтр: ВЫКЛ":
         with lock:
             st["ai_boost"] = not st["ai_boost"]
             is_ai = st["ai_boost"]
             save_config()
-        lbl = "ВКЛЮЧЕН (ИИ автоматически усиливает сильные связки и режет балл убыточным)" if is_ai else "ВЫКЛЮЧЕН (ИИ работает только в режиме подсказок в отчётах)"
+        lbl = "ВКЛЮЧЕН (ИИ автоматически усиливает сильные связки из постоянной памяти)" if is_ai else "ВЫКЛЮЧЕН (ИИ работает только в режиме подсказок в отчётах)"
         send(f"🧠 Модуль самообучения ИИ: {lbl}", mid)
     elif text == "💱 Пары":
         send("💱 Выберите валютные пары для анализа:", mid, inline=kb_pairs())
@@ -1376,7 +1770,12 @@ def handle_message(msg):
             stats.clear()
             stats.update(default_stats())
             save_stats()
-        send("🗑 Вся статистика, аудит и база знаний ИИ очищены.", mid)
+            ai_cnt = ai_memory.get("total_learned_trades", 0)
+        send(
+            "🗑 Текущая история сделок и отчёты сессии очищены.\n"
+            f"🧠 Долгосрочная база знаний ИИ ({ai_cnt} обученных сделок и лучшие комбинации) СОХРАНЕНА и продолжает работать!",
+            mid,
+        )
 
 
 def handle_callback(cb):
@@ -1445,3 +1844,5 @@ if __name__ == "__main__":
         threading.Thread(target=scanner_loop, daemon=True).start()
         threading.Thread(target=trade_monitor_loop, daemon=True).start()
         polling_loop()
+
+
