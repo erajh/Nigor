@@ -10,8 +10,8 @@ from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 
 # ================= НАСТРОЙКИ =================
-TOKEN = os.getenv("BOT_TOKEN", "9235436467:AAEyLt-Qi9thEovsL0NG2KfBVoIW-b1ZBJc")
-CHAT_ID = os.getenv("CHAT_ID", "6139378752")
+TOKEN = os.getenv("BOT_TOKEN", "9235436467:AAG8Zdgvcb3TbXqmYkv5bc8-KfBcxuu0Em0").strip()
+CHAT_ID = os.getenv("CHAT_ID", "6139378752").strip()
 
 TG = f"https://telegram.org{TOKEN}"
 YH_HOSTS = [
@@ -1363,8 +1363,8 @@ except Exception as e:
 print(f"[Polling error]: {e}")
 time.sleep(3)
 if name == "main":
-if TOKEN == "YOUR_BOT_TOKEN_HERE":
-print("ОШИБКА: Укажите новый токен бота в переменной BOT_TOKEN или в коде!")
+if not TOKEN:
+print("ОШИБКА: Не задана переменная окружения BOT_TOKEN!")
 else:
 threading.Thread(target=scanner_loop, daemon=True).start()
 threading.Thread(target=trade_monitor_loop, daemon=True).start()
