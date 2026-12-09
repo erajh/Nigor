@@ -971,8 +971,8 @@ class UltimateForexBinaryBot:
 
 
 if __name__ == "__main__":
-    TELEGRAM_TOKEN = os.getenv("BOT_TOKEN", "9235436467:AAF6AIF6NVCRMDaRykCAQB_jA8iofBja9eY")
-    CHAT_ID = int(os.getenv("CHAT_ID", "6139378752"))
+    TELEGRAM_TOKEN = "9235436467:AAEEY9lqhc28y1QaytYDHpXF7GAteXgMv4s"
+    CHAT_ID = 6139378752
 
     forex_watchlist = [
         "EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "AUD/USD", "USD/CAD", "NZD/USD",
