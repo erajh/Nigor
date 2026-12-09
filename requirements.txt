@@ -1,1 +1,9 @@
+numpy
+pandas
 requests
+pyTelegramBotAPI
+yfinance
+scipy
+scikit-learn
+matplotlib
+mplfinance
