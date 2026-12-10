@@ -1,9 +1,9 @@
-numpy
-pandas
-requests
 pyTelegramBotAPI
 yfinance
+pandas
+numpy
 scipy
 scikit-learn
 matplotlib
-mplfinance
+requests
+
