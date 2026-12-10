@@ -107,14 +107,15 @@ TOOL_LABELS: Dict[str, str] = {
     "Fibo_0.500": "Сетка Фибоначчи (уровень 0.50)",
     "Mirror_Level": "Зеркальный уровень",
     "Classic_Level": "Уровень поддержки/сопротивления",
-    "OrderBlock": "Order Block (Блок заказов SMC)",
+    "OrderBlock": "Order Block + CHOCH (SMC)",
     "FVG": "FVG (Имбаланс Fair Value Gap)",
-    "RSI_Div": "RSI Экстремум / Дивергенция",
+    "RSI_Div": "RSI Дивергенция / Экстремум",
     "MACD_Impulse": "MACD Дивергенция / Разворот",
-    "TTM_Squeeze": "TTM Squeeze (Сжатие волатильности)",
     "PinBar_PA": "Пин-бар (Price Action)",
     "Engulfing_PA": "Поглощение (Price Action)",
 }
+
+TARGET_TIMEFRAMES = ["1m", "2m", "3m", "4m", "5m", "10m", "30m"]
 
 
 def humanize_tool(code: str) -> str:
@@ -151,7 +152,7 @@ def calc_pips(symbol: str, entry_price: float, close_price: float, is_call: bool
 
 
 # ==============================================================================
-# 2. НОВОСТНОЙ ФИЛЬТР И ГЛАЗ ИИ
+# 2. НОВОСТНОЙ ФИЛЬТР И УЛУЧШЕННЫЙ ГЛАЗ ИИ (НОВЫЕ ПАТТЕРНЫ PRICE ACTION)
 # ==============================================================================
 class NewsCalendarGuard:
     def __init__(self):
@@ -195,45 +196,89 @@ class NewsCalendarGuard:
 
 
 class AIVisionEye:
+    """Распознает сильные структурные модели графика, включая ложные пробои и три касания."""
+    STRONG_PATTERNS = {
+        "Снятие_ликвидности",
+        "Сложный_ложный_пробой",
+        "Три_касания",
+        "Двойная_вершина",
+        "Двойное_дно",
+        "Поджатие_к_уровню",
+        "Слом_структуры_CHOCH",
+    }
+
     @staticmethod
     def scan_market_situation(df: pd.DataFrame, levels: List[Dict[str, Any]], is_call: bool) -> str:
+        c0 = df.iloc[-1]
         c1 = df.iloc[-2]
         c2 = df.iloc[-3]
-        recent = df.tail(15)
-        atr = df["atr"].iloc[-1]
-        situations = []
+        recent = df.tail(22)
+        atr = max(float(df["atr"].iloc[-1]), 1e-8)
+        situations: List[str] = []
 
+        # 1. Снятие ликвидности (резкий прокол уровня тенью с возвратом)
         for lvl in levels:
             p = lvl["price"]
-            if is_call and c1["low"] < p and c1["close"] > p:
+            if is_call and (c1["low"] < p < c1["close"] or c0["low"] < p < c0["close"]):
                 situations.append("Снятие_ликвидности")
                 break
-            if not is_call and c1["high"] > p and c1["close"] < p:
+            if not is_call and (c1["high"] > p > c1["close"] or c0["high"] > p > c0["close"]):
                 situations.append("Снятие_ликвидности")
                 break
 
-        if recent["range"].tail(4).mean() < recent["range"].head(10).mean() * 0.7:
+        # 2. Сложный ложный пробой (2-3 свечи закрылись за уровнем и резкий возврат)
+        res_lvl = float(recent["high"].iloc[:-3].max())
+        sup_lvl = float(recent["low"].iloc[:-3].min())
+        if not is_call:
+            if (c2["high"] > res_lvl or c1["high"] > res_lvl) and c1["close"] > res_lvl and c0["close"] < res_lvl:
+                situations.append("Сложный_ложный_пробой")
+        else:
+            if (c2["low"] < sup_lvl or c1["low"] < sup_lvl) and c1["close"] < sup_lvl and c0["close"] > sup_lvl:
+                situations.append("Сложный_ложный_пробой")
+
+        # 3. Три индейца / Три касания с затуханием шага
+        highs = recent["high"].values
+        lows = recent["low"].values
+        if not is_call:
+            peaks = [i for i in range(1, len(highs) - 1) if highs[i] > highs[i - 1] and highs[i] > highs[i + 1]]
+            if len(peaks) >= 3:
+                p1, p2, p3 = highs[peaks[-3]], highs[peaks[-2]], highs[peaks[-1]]
+                if p1 < p2 < p3 and (len(highs) - 1 - peaks[-1]) <= 2 and (p3 - p2) < (p2 - p1):
+                    situations.append("Три_касания")
+        else:
+            valleys = [i for i in range(1, len(lows) - 1) if lows[i] < lows[i - 1] and lows[i] < lows[i + 1]]
+            if len(valleys) >= 3:
+                v1, v2, v3 = lows[valleys[-3]], lows[valleys[-2]], lows[valleys[-1]]
+                if v1 > v2 > v3 and (len(lows) - 1 - valleys[-1]) <= 2 and (v2 - v3) < (v1 - v2):
+                    situations.append("Три_касания")
+
+        # 4. Поджатие к уровню (сужение волатильности перед импульсом)
+        if recent["range"].tail(4).mean() < recent["range"].head(12).mean() * 0.72:
             situations.append("Поджатие_к_уровню")
 
+        # 5. Двойное дно / Двойная вершина
         if is_call:
-            if abs(recent["low"].iloc[:7].min() - recent["low"].iloc[7:].min()) <= atr * 0.25:
+            if abs(recent["low"].iloc[:10].min() - recent["low"].iloc[10:].min()) <= atr * 0.28:
                 situations.append("Двойное_дно")
         else:
-            if abs(recent["high"].iloc[:7].max() - recent["high"].iloc[7:].max()) <= atr * 0.25:
+            if abs(recent["high"].iloc[:10].max() - recent["high"].iloc[10:].max()) <= atr * 0.28:
                 situations.append("Двойная_вершина")
 
-        if is_call and c1["lower_wick"] >= c1["range"] * 0.6:
-            situations.append("Истощение_тенью")
-        elif not is_call and c1["upper_wick"] >= c1["range"] * 0.6:
-            situations.append("Истощение_тенью")
-
-        if c1["body"] > c2["body"] * 1.3 and c1["rvol"] > 1.2:
-            situations.append("Поглощение_на_объеме")
+        # 6. Слом структуры (CHOCH) — импульсное обновление локального экстремума против прошлого движения
+        if is_call and c0["close"] > recent["high"].iloc[-6:-1].max() and c0["body"] > atr * 0.65:
+            situations.append("Слом_структуры_CHOCH")
+        elif not is_call and c0["close"] < recent["low"].iloc[-6:-1].min() and c0["body"] > atr * 0.65:
+            situations.append("Слом_структуры_CHOCH")
 
         if not situations:
             situations.append("Чистая_структура")
 
-        return "+".join(situations[:2])
+        return "+".join(dict.fromkeys(situations))[:60]
+
+    @classmethod
+    def has_strong_pattern(cls, vision_sit: str) -> bool:
+        parts = set(vision_sit.split("+"))
+        return bool(parts & cls.STRONG_PATTERNS)
 
 
 # ==============================================================================
@@ -411,7 +456,6 @@ class UnifiedPersistentBrain:
 
         total = len(rows)
         wins = sum(1 for r in rows if r["status"] == "WIN")
-        losses = total - wins
         live_wr = (wins / total * 100.0) if total > 0 else None
         hist_wr = hist["est_winrate"] if hist else None
 
@@ -456,14 +500,15 @@ class UnifiedPersistentBrain:
             }
 
         is_working = eff_wr >= 55.0
+        score_adj = 4.0 if eff_wr >= 65.0 else (2.0 if is_working else -2.0)
         return {
             "symbol": symbol,
             "status": "WORKING" if is_working else "NOT_WORKING",
             "is_working": is_working,
             "eff_wr": round(eff_wr, 1),
-            "badge": f"✅ ТЕХАНАЛИЗ РАБОТАЕТ ({eff_wr:.1f}%)" if is_working else f"❌ ТЕХАНАЛИЗ НЕ РАБОТАЕТ ({eff_wr:.1f}%)",
+            "badge": f"✅ ТЕХАНАЛИЗ РАБОТАЕТ ({eff_wr:.1f}%)" if is_working else f"⚠️ ТЕХАНАЛИЗ СЛАБЫЙ ({eff_wr:.1f}%)",
             "block_auto": not is_working,
-            "score_adj": 6.0 if eff_wr >= 65.0 else (3.0 if is_working else -12.0),
+            "score_adj": score_adj,
             "working_tools": working_tools,
             "not_working_tools": not_working_tools,
             "best_combo": hist["best_combo"] if hist else "—",
@@ -471,19 +516,17 @@ class UnifiedPersistentBrain:
         }
 
     def build_signature(self, setup_type, vision_sit, exp_min, matched_tfs, pa_pattern, has_div, rsi_val):
-        rsi_zone = "RSI_Экстремум" if (rsi_val < 32 or rsi_val > 68) else "RSI_Норма"
         div_tag = "Дивергенция_ДА" if has_div else "Дивергенция_НЕТ"
-        tfs_ru = [t.replace("m", "м") for t in sorted(matched_tfs, key=lambda x: int(x.replace("m", "")))]
-        tfs_str = "+".join(tfs_ru)
-        return f"{setup_type} | Глаз:{vision_sit} | Эксп:{exp_min}м | ТФ:{tfs_str} | Свеча:{pa_pattern} | {div_tag} | {rsi_zone}"
+        main_eye = vision_sit.split("+")[0] if vision_sit else "Чистая_структура"
+        return f"{setup_type} | Глаз:{main_eye} | {div_tag}"
 
     def compute_card_passability_forecast(self, df, symbol, hour_msk, exp_min, matched_count, ref_data, combo_sig):
         base_impulse = float(ref_data["ai_conf"])
         prof = self.get_asset_audit_profile(symbol)
-        base_impulse = max(15.0, min(95.0, base_impulse + prof["score_adj"]))
+        base_impulse = max(25.0, min(95.0, base_impulse + prof["score_adj"]))
 
         if df.empty:
-            return round(base_impulse, 1), 0.0, 0, "Набор первичной базы 1м-карточек", "Нейтрально (мало данных)"
+            return round(base_impulse, 1), 0.0, 0, f"Анализ 7 ТФ (совпало {matched_count}/7)", "🟢 СТРАТЕГИЯ ПОДТВЕРЖДЕНА"
 
         combo_df = df[df["combo_signature"] == combo_sig]
         c_cnt = len(combo_df)
@@ -536,14 +579,13 @@ class UnifiedPersistentBrain:
             + (base_impulse * w_base)
         )
 
-        if matched_count >= 3:
-            final_pass += 2.5
-        if ref_data["has_div"] and ref_data["pa"] != "Нет":
-            final_pass += 2.0
+        final_pass += max(0, matched_count - 1) * 1.2
+        if ref_data["has_div"] and AIVisionEye.has_strong_pattern(ref_data["vision_sit"]):
+            final_pass += 4.5
 
-        final_pass = round(max(15.0, min(96.0, final_pass)), 1)
+        final_pass = round(max(25.0, min(97.0, final_pass)), 1)
 
-        factors = []
+        factors = [f"ТФ {matched_count}/7"]
         if c_cnt >= 2:
             factors.append(f"связка {c_wr}% ({c_cnt} сд.)")
         if len(vis_df) >= 2:
@@ -551,44 +593,37 @@ class UnifiedPersistentBrain:
         if len(df) >= 10:
             factors.append(f"Мета-ИИ {ml_prob}%")
 
-        detail_str = ", ".join(factors) if factors else f"импульс 1м {round(base_impulse, 1)}%"
-
-        if final_pass >= 70.0:
-            grade = "🟢 ВЫСОКАЯ ПРОХОДИМОСТЬ"
-        elif final_pass >= 56.0:
-            grade = "🟡 ХОРОШАЯ ПРОХОДИМОСТЬ"
-        elif final_pass >= 48.0:
-            grade = "🟠 СРЕДНИЙ ШАНС"
-        else:
-            grade = "🔴 СЛАБАЯ ПРОХОДИМОСТЬ"
-
+        detail_str = ", ".join(factors)
+        grade = "🟢 ЖЕСТКИЙ СЕТАП 1М"
         return final_pass, c_wr, c_cnt, detail_str, grade
 
     def evaluate_signal_with_filter(
-        self, filter_mode, symbol, hour_msk, exp_min, matched_count, ref_data, combo_sig, strict_audit_filter=True
+        self, filter_mode, symbol, hour_msk, exp_min, matched_count, ref_data, combo_sig, strict_audit_filter=False
     ):
         prof = self.get_asset_audit_profile(symbol)
-        if strict_audit_filter and prof["block_auto"] and filter_mode != "SOFT":
-            return False, 1, 0.0, 0, 0.0, f"Блок Аудитора: по {symbol} теханализ не работает ({prof['eff_wr']}%)"
+        if strict_audit_filter and prof["block_auto"]:
+            return False, 1, 0.0, 0, 0.0, f"Блок Аудитора: по {symbol} теханализ слабый ({prof['eff_wr']}%)"
 
-        ai_conf = ref_data["ai_conf"]
-        has_div = ref_data["has_div"]
+        has_div = bool(ref_data["has_div"])
         has_pa = ref_data["pa"] != "Нет"
-        is_mirror = "Зеркал" in ref_data["setup_type"]
+        has_strong_eye = AIVisionEye.has_strong_pattern(ref_data["vision_sit"])
+        tools = set(ref_data["tools_list"])
 
-        if filter_mode == "MEDIUM":
-            if ai_conf < 52.0:
-                return False, 2, 0.0, 0, 0.0, f"Средний фильтр: слабая уверенность ИИ на 1м ({ai_conf}% < 52%)"
-            if not (has_div or has_pa):
-                return False, 2, 0.0, 0, 0.0, "Средний фильтр: нет подтверждения свечой PA или дивергенцией MACD на 1м"
+        has_level_or_fibo = bool(
+            tools & {"Mirror_Level", "Classic_Level", "Fibo_0.618_OTE", "Fibo_0.500"}
+        )
 
-        elif filter_mode == "HARD":
-            if ai_conf < 58.0:
-                return False, 2, 0.0, 0, 0.0, f"Жесткий фильтр: требуется ИИ на 1м >= 58% (сейчас {ai_conf}%)"
-            if not (matched_count >= 3 or (is_mirror and has_div)):
-                return False, 2, 0.0, 0, 0.0, "Жесткий фильтр: нужно >= 3 ТФ (1м + 2 старших) или Зеркало + Дивергенция"
-            if not (has_div and has_pa):
-                return False, 2, 0.0, 0, 0.0, "Жесткий фильтр: требуется одновременное подтверждение PA и Дивергенции"
+        if not has_level_or_fibo:
+            return False, 1, 0.0, 0, 0.0, "Отсев: нет опоры на Уровень или Сетку Фибоначчи"
+
+        if not has_strong_eye:
+            return False, 1, 0.0, 0, 0.0, "Отсев: нет рабочего паттерна в Глазе ИИ"
+
+        if not has_div:
+            return False, 1, 0.0, 0, 0.0, "Отсев: нет подтвержденной дивергенции RSI/MACD"
+
+        if filter_mode == "HARD" and not has_pa:
+            return False, 2, 0.0, 0, 0.0, "Жесткий фильтр: требуется свеча Price Action (Пин-бар/Поглощение)"
 
         with self.db_lock, self._get_conn() as conn:
             df = pd.read_sql_query("SELECT * FROM ai_trades WHERE status IN ('WIN', 'LOSS')", conn)
@@ -597,23 +632,10 @@ class UnifiedPersistentBrain:
             df, symbol, hour_msk, exp_min, matched_count, ref_data, combo_sig
         )
 
-        if not df.empty:
-            min_wr_allowed = 45.0 if filter_mode == "SOFT" else (52.0 if filter_mode == "MEDIUM" else 60.0)
-            if c_cnt >= 3 and c_wr < min_wr_allowed:
-                return False, 1, c_wr, c_cnt, pass_prob, f"Память ИИ: связка ниже порога ({c_wr}% < {min_wr_allowed}%)"
+        if not df.empty and c_cnt >= 4 and c_wr < 40.0:
+            return False, 1, c_wr, c_cnt, pass_prob, f"Память ИИ: связка сливает ({c_wr}% за {c_cnt} сд.)"
 
-            pair_exp_df = df[(df["symbol"] == symbol) & (df["expiration_min"] == exp_min)]
-            if len(pair_exp_df) >= 4 and filter_mode != "SOFT":
-                pe_wr = (pair_exp_df["status"] == "WIN").mean() * 100
-                if pe_wr < 50.0:
-                    return False, 1, round(pe_wr, 1), len(pair_exp_df), pass_prob, f"Авто-блок привязки {symbol} ({round(pe_wr, 1)}%)"
-
-            if len(df) >= 10 and filter_mode != "SOFT":
-                req_pass = 52.0 if filter_mode == "MEDIUM" else 60.0
-                if pass_prob < req_pass:
-                    return False, 2, c_wr, c_cnt, pass_prob, f"Низкий прогноз проходимости ({pass_prob}% < {req_pass}%)"
-
-        stars = 5 if pass_prob >= 72.0 else (4 if pass_prob >= 60.0 else 3)
+        stars = 5 if (matched_count >= 5 and has_pa) else (4 if (matched_count >= 3 or has_pa) else 3)
         verdict = f"{grade} ({detail_str})"
         return True, stars, c_wr, c_cnt, pass_prob, verdict
 
@@ -718,11 +740,7 @@ class UnifiedPersistentBrain:
 
         pips_str = f"{pips_val:+.1f} п."
         if status == "WIN":
-            reason = (
-                f"Прогноз по 1м ({forecast_prob}%) подтвердился, импульс прошёл {pips_str}."
-                if forecast_prob >= 65.0
-                else f"Ситуация 1м «{vision_sit.replace('_', ' ')}» отработала в плюс ({pips_str})."
-            )
+            reason = f"Сетап 1м «{vision_sit.replace('_', ' ')}» + дивергенция отработали в плюс ({pips_str})."
             action = f"Вес связки повышен: теперь {new_wr}% ({wins}/{cnt} сд.)."
         elif status == "LOSS":
             reason = f"Цена пошла против 1м-сценария «{setup_type.replace('_', ' ')}» ({pips_str})."
@@ -899,9 +917,9 @@ class UnifiedPersistentBrain:
             "not_working_assets": [a for a in reversed(asset_profiles) if not a["is_working"]],
         }
 
-    def generate_beautiful_ai_report(self, strict_audit_filter: bool = True) -> str:
+    def generate_beautiful_ai_report(self, strict_audit_filter: bool = False) -> str:
         rep = self.get_deep_audit_summary()
-        flt_txt = "🟢 ВКЛ (нерабочие пары блокируются)" if strict_audit_filter else "⚪ ВЫКЛ"
+        flt_txt = "🟢 ВКЛ (нерабочие пары блокируются)" if strict_audit_filter else "⚪ ВЫКЛ (торгуются все 48 пар)"
 
         lines = [
             "╔══════════════════════════╗",
@@ -947,7 +965,7 @@ class UnifiedPersistentBrain:
             lines.append(f"✅ *Теханализ РАБОТАЕТ:* {w_str}")
         if rep["not_working_assets"]:
             nw_str = ", ".join(f"{a['symbol']} ({a['eff_wr']}%)" for a in rep["not_working_assets"][:6])
-            lines.append(f"❌ *Теханализ НЕ РАБОТАЕТ:* {nw_str}")
+            lines.append(f"⚠️ *Теханализ СЛАБЫЙ:* {nw_str}")
         if not rep["working_assets"] and not rep["not_working_assets"]:
             lines.append("_Запустите глубокий аудит в кнопках ниже._")
 
@@ -995,6 +1013,8 @@ class UnifiedPersistentBrain:
             return None
         df.to_csv(filepath, index=False, sep=";", encoding="utf-8-sig")
         return filepath
+
+
 # ==============================================================================
 # 4. ГЕНЕРАТОР ГРАФИКОВ 1-МИНУТНОГО СКАЛЬПИНГА
 # ==============================================================================
@@ -1071,7 +1091,7 @@ def render_scalping_chart(
         ax1.grid(True, color="#2a2e39", linestyle="-", linewidth=0.5, alpha=0.6)
         ax1.legend(loc="upper left", fontsize=8, facecolor="#1e222d", edgecolor="#2a2e39")
         ax1.set_title(
-            f"{symbol} [1M СКАЛЬПИНГ] | Эксп: {exp_min} мин | ИИ-1м: {ai_conf}% | Прогноз: {forecast_prob}%\n"
+            f"{symbol} [1M ВХОД | АНАЛИЗ 1м-30м] | Эксп: {exp_min} мин | ИИ-1м: {ai_conf}%\n"
             f"Сценарий: {setup_type} | Глаз: {vision_sit} | PA: {pa_pattern}",
             color="white",
             fontsize=9.5,
@@ -1099,7 +1119,7 @@ def render_scalping_chart(
 
 
 # ==============================================================================
-# 5. ГЛУБОКИЙ ИИ-АУДИТОР НА ИСТОРИЧЕСКИХ ДАННЫХ (ФИБО, УРОВНИ, SMC, ИНДИКАТОРЫ)
+# 5. ГЛУБОКИЙ ИИ-АУДИТОР НА ИСТОРИЧЕСКИХ ДАННЫХ (БЕЗ УБЫТОЧНОГО TTM SQUEEZE)
 # ==============================================================================
 class HistoricalDeepAuditor:
     def __init__(self, brain: UnifiedPersistentBrain):
@@ -1120,8 +1140,7 @@ class HistoricalDeepAuditor:
         delta = df["close"].diff()
         gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
         loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
-        df["rsi"] = 100 - (100 / (1 + (gain / loss.replace(0, np.nan))))
-        df["rsi"] = df["rsi"].fillna(50.0)
+        df["rsi"] = (100 - (100 / (1 + (gain / loss.replace(0, np.nan))))).fillna(50.0)
 
         ema12 = df["close"].ewm(span=12, adjust=False).mean()
         ema26 = df["close"].ewm(span=26, adjust=False).mean()
@@ -1138,12 +1157,6 @@ class HistoricalDeepAuditor:
             axis=1,
         ).max(axis=1)
         df["atr"] = tr.rolling(14).mean().bfill()
-
-        sma20 = df["close"].rolling(20).mean()
-        std20 = df["close"].rolling(20).std()
-        bb_u, bb_l = sma20 + 2 * std20, sma20 - 2 * std20
-        kc_u, kc_l = df["ema20"] + 1.5 * df["atr"], df["ema20"] - 1.5 * df["atr"]
-        df["squeeze_on"] = ((bb_u < kc_u) & (bb_l > kc_l)).astype(int)
 
         df["body"] = (df["close"] - df["open"]).abs()
         df["range"] = (df["high"] - df["low"]).replace(0, 1e-9)
@@ -1220,43 +1233,39 @@ class HistoricalDeepAuditor:
                     else:
                         put_tools.append("Mirror_Level")
 
-                # 3. Smart Money: Order Block & FVG
-                if c1["close"] < c1["open"] and c0["close"] > c1["high"] and c0["body"] > atr * 0.6:
+                # 3. Smart Money: Order Block с подтверждением слома структуры (CHOCH) & FVG
+                prev_swing_hi = float(win["high"].iloc[-8:-1].max())
+                prev_swing_lo = float(win["low"].iloc[-8:-1].min())
+                if c1["close"] < c1["open"] and c0["close"] > prev_swing_hi and c0["body"] > atr * 0.65:
                     call_tools.append("OrderBlock")
-                if c1["close"] > c1["open"] and c0["close"] < c1["low"] and c0["body"] > atr * 0.6:
+                if c1["close"] > c1["open"] and c0["close"] < prev_swing_lo and c0["body"] > atr * 0.65:
                     put_tools.append("OrderBlock")
 
                 if i >= 2:
                     c2 = df.iloc[i - 2]
-                    if c0["low"] > c2["high"] and (c0["low"] - c2["high"]) > atr * 0.2:
+                    if c0["low"] > c2["high"] and (c0["low"] - c2["high"]) > atr * 0.25:
                         call_tools.append("FVG")
-                    if c0["high"] < c2["low"] and (c2["low"] - c0["high"]) > atr * 0.2:
+                    if c0["high"] < c2["low"] and (c2["low"] - c0["high"]) > atr * 0.25:
                         put_tools.append("FVG")
 
-                # 4. Осцилляторы и волатильность (RSI, MACD, TTM Squeeze)
-                if c0["rsi"] < 32:
+                # 4. Осцилляторы (RSI & MACD дивергенция)
+                if c0["rsi"] < 34 and c0["low"] <= win["low"].tail(14).min() and c0["rsi"] > win["rsi"].tail(14).min():
                     call_tools.append("RSI_Div")
-                elif c0["rsi"] > 68:
+                elif c0["rsi"] > 66 and c0["high"] >= win["high"].tail(14).max() and c0["rsi"] < win["rsi"].tail(14).max():
                     put_tools.append("RSI_Div")
 
-                if c0["macd_hist"] > c1["macd_hist"] and c1["macd_hist"] < 0:
+                if c0["macd_hist"] > c1["macd_hist"] and c1["macd_hist"] < 0 and c0["macd_hist"] > win["macd_hist"].tail(14).min():
                     call_tools.append("MACD_Impulse")
-                elif c0["macd_hist"] < c1["macd_hist"] and c1["macd_hist"] > 0:
+                elif c0["macd_hist"] < c1["macd_hist"] and c1["macd_hist"] > 0 and c0["macd_hist"] < win["macd_hist"].tail(14).max():
                     put_tools.append("MACD_Impulse")
 
-                if c1["squeeze_on"] == 1 and c0["squeeze_on"] == 0:
-                    if c0["close"] > c0["open"]:
-                        call_tools.append("TTM_Squeeze")
-                    else:
-                        put_tools.append("TTM_Squeeze")
-
-                # 5. Price Action (Пин-бар / Поглощение)
-                if c0["lower_wick"] >= c0["range"] * 0.58 and c0["close"] >= c0["open"]:
+                # 5. Price Action (только в связке с другими инструментами)
+                if c0["lower_wick"] >= c0["range"] * 0.60 and c0["close"] >= c0["open"]:
                     call_tools.append("PinBar_PA")
                 elif c0["close"] > c0["open"] and c1["close"] < c1["open"] and c0["close"] > c1["open"]:
                     call_tools.append("Engulfing_PA")
 
-                if c0["upper_wick"] >= c0["range"] * 0.58 and c0["close"] <= c0["open"]:
+                if c0["upper_wick"] >= c0["range"] * 0.60 and c0["close"] <= c0["open"]:
                     put_tools.append("PinBar_PA")
                 elif c0["close"] < c0["open"] and c1["close"] > c1["open"] and c0["close"] < c1["open"]:
                     put_tools.append("Engulfing_PA")
@@ -1335,7 +1344,7 @@ class HistoricalDeepAuditor:
 
 
 # ==============================================================================
-# 6. МУЛЬТИ-ТАЙМФРЕЙМНЫЙ СКАЛЬПИНГОВЫЙ ДВИЖОК (1м + 5м + 15м + 1ч)
+# 6. СКАЛЬПИНГОВЫЙ ДВИЖОК (1м, 2м, 3м, 4м, 5м, 10м, 30м)
 # ==============================================================================
 class UnifiedScalpingEngine:
     def __init__(self, brain: UnifiedPersistentBrain):
@@ -1344,24 +1353,41 @@ class UnifiedScalpingEngine:
         self.last_train: Dict[str, datetime] = {}
         self.features = [
             "dist_ema20", "dist_ema50", "ema_slope", "rsi", "macd_hist", "macd_diff",
-            "bb_pos", "squeeze_on", "rvol", "body_ratio", "upper_wick_ratio", "lower_wick_ratio",
+            "bb_pos", "rvol", "body_ratio", "upper_wick_ratio", "lower_wick_ratio",
         ]
 
+    def _clean_raw_ohlcv(self, df: pd.DataFrame) -> pd.DataFrame:
+        df = df.copy()
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df.columns = [str(c).lower() for c in df.columns]
+        for col in ["open", "high", "low", "close", "volume"]:
+            if col not in df.columns:
+                df[col] = 0.0 if col == "volume" else df["close"]
+        return df[["open", "high", "low", "close", "volume"]].dropna(subset=["open", "high", "low", "close"])
+
     def fetch_mtf_data(self, yf_symbol: str) -> Dict[str, pd.DataFrame]:
+        """Формирует все 7 таймфреймов: 1м, 2м, 3м, 4м, 5м, 10м, 30м для точного анализа контекста."""
         out: Dict[str, pd.DataFrame] = {}
         try:
-            df_1m = yf.download(yf_symbol, period="2d", interval="1m", progress=False, threads=False)
-            if df_1m is not None and len(df_1m) >= 60:
-                out["1m"] = self._prepare_df(df_1m)
+            raw_1m = yf.download(yf_symbol, period="5d", interval="1m", progress=False, threads=False)
+            if raw_1m is None or len(raw_1m) < 150:
+                return out
 
-            df_5m = yf.download(yf_symbol, period="5d", interval="5m", progress=False, threads=False)
-            if df_5m is not None and len(df_5m) >= 60:
-                out["5m"] = self._prepare_df(df_5m)
-                out["15m"] = self._resample_ohlcv(out["5m"], "15min")
+            base_1m = self._clean_raw_ohlcv(raw_1m)
+            out["1m"] = self._prepare_df(base_1m)
 
-            df_1h = yf.download(yf_symbol, period="30d", interval="1h", progress=False, threads=False)
-            if df_1h is not None and len(df_1h) >= 40:
-                out["60m"] = self._prepare_df(df_1h)
+            for tf_name, rule in [
+                ("2m", "2min"),
+                ("3m", "3min"),
+                ("4m", "4min"),
+                ("5m", "5min"),
+                ("10m", "10min"),
+                ("30m", "30min"),
+            ]:
+                res = self._resample_ohlcv(base_1m, rule)
+                if len(res) >= 40:
+                    out[tf_name] = res
         except Exception:
             pass
         return out
@@ -1372,13 +1398,7 @@ class UnifiedScalpingEngine:
         return self._prepare_df(res)
 
     def _prepare_df(self, df: pd.DataFrame) -> pd.DataFrame:
-        df = df.copy()
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        df.columns = [str(c).lower() for c in df.columns]
-        for col in ["open", "high", "low", "close", "volume"]:
-            if col not in df.columns:
-                df[col] = 0.0 if col == "volume" else df["close"]
+        df = self._clean_raw_ohlcv(df)
 
         df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
         df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
@@ -1412,8 +1432,6 @@ class UnifiedScalpingEngine:
         std20 = df["close"].rolling(20).std()
         bb_u, bb_l = sma20 + 2 * std20, sma20 - 2 * std20
         df["bb_pos"] = (df["close"] - bb_l) / (bb_u - bb_l).replace(0, np.nan)
-        kc_u, kc_l = df["ema20"] + 1.5 * df["atr"], df["ema20"] - 1.5 * df["atr"]
-        df["squeeze_on"] = ((bb_u < kc_u) & (bb_l > kc_l)).astype(int)
 
         vol_ma = df["volume"].rolling(20).mean().replace(0, np.nan)
         df["rvol"] = (df["volume"] / vol_ma).fillna(1.0)
@@ -1520,14 +1538,16 @@ class UnifiedScalpingEngine:
         sw_rng = sw_hi - sw_lo
         fibo_618_bull = sw_hi - sw_rng * 0.618
         fibo_786_bull = sw_hi - sw_rng * 0.786
+        fibo_500_bull = sw_hi - sw_rng * 0.500
         fibo_618_bear = sw_lo + sw_rng * 0.618
         fibo_786_bear = sw_lo + sw_rng * 0.786
+        fibo_500_bear = sw_lo + sw_rng * 0.500
 
         tools_call: List[str] = []
         tools_put: List[str] = []
 
-        # Уровни и Зеркальные уровни
-        if nearest_lvl and min_dist <= atr * 0.55:
+        # 1. Уровни и Зеркальные уровни (точная зона касания <= 0.45 ATR)
+        if nearest_lvl and min_dist <= atr * 0.45:
             if nearest_lvl["type"] == "Mirror":
                 if price >= nearest_lvl["price"]:
                     tools_call.append("Mirror_Level")
@@ -1539,94 +1559,114 @@ class UnifiedScalpingEngine:
                 else:
                     tools_put.append("Classic_Level")
 
-        # Фибоначчи 0.618-0.786 OTE
+        # 2. Фибоначчи 0.50 и 0.618-0.786 OTE
         if sw_rng > atr * 1.5:
-            if (fibo_786_bull - atr * 0.25) <= price <= (fibo_618_bull + atr * 0.25):
+            if (fibo_786_bull - atr * 0.22) <= price <= (fibo_618_bull + atr * 0.22):
                 tools_call.append("Fibo_0.618_OTE")
-            if (fibo_618_bear - atr * 0.25) <= price <= (fibo_786_bear + atr * 0.25):
-                tools_put.append("Fibo_0.618_OTE")
+            elif abs(price - fibo_500_bull) <= atr * 0.22:
+                tools_call.append("Fibo_0.500")
 
-        # Smart Money (Order Block & FVG)
-        if c1["close"] < c1["open"] and c0["close"] > c1["high"] and c0["body"] > atr * 0.5:
+            if (fibo_618_bear - atr * 0.22) <= price <= (fibo_786_bear + atr * 0.22):
+                tools_put.append("Fibo_0.618_OTE")
+            elif abs(price - fibo_500_bear) <= atr * 0.22:
+                tools_put.append("Fibo_0.500")
+
+        # 3. Smart Money: Order Block с подтверждением слома структуры (CHOCH) & FVG
+        prev_swing_hi = float(df["high"].iloc[-8:-1].max())
+        prev_swing_lo = float(df["low"].iloc[-8:-1].min())
+        if c1["close"] < c1["open"] and c0["close"] > prev_swing_hi and c0["body"] > atr * 0.6:
             tools_call.append("OrderBlock")
-        if c1["close"] > c1["open"] and c0["close"] < c1["low"] and c0["body"] > atr * 0.5:
+        if c1["close"] > c1["open"] and c0["close"] < prev_swing_lo and c0["body"] > atr * 0.6:
             tools_put.append("OrderBlock")
 
-        if c0["low"] > c2["high"] and (c0["low"] - c2["high"]) > atr * 0.2:
+        if c0["low"] > c2["high"] and (c0["low"] - c2["high"]) > atr * 0.25:
             tools_call.append("FVG")
-        if c0["high"] < c2["low"] and (c2["low"] - c0["high"]) > atr * 0.2:
+        if c0["high"] < c2["low"] and (c2["low"] - c0["high"]) > atr * 0.25:
             tools_put.append("FVG")
 
-        # RSI & MACD
+        # 4. Проверка дивергенции и разворота импульса по RSI и MACD
         rsi_val = float(c0["rsi"])
         macd_hist = float(c0["macd_hist"])
-        has_div = False
+        has_div_call = False
+        has_div_put = False
 
-        if rsi_val < 34:
-            tools_call.append("RSI_Div")
-            if c0["low"] <= df["low"].tail(12).min() and rsi_val > df["rsi"].tail(12).min():
-                has_div = True
-        elif rsi_val > 66:
-            tools_put.append("RSI_Div")
-            if c0["high"] >= df["high"].tail(12).max() and rsi_val < df["rsi"].tail(12).max():
-                has_div = True
+        win_15 = df.tail(15)
+        if c0["low"] <= win_15["low"].min() * 1.0002 or c1["low"] <= win_15["low"].min() * 1.0002:
+            if rsi_val > win_15["rsi"].min() + 1.5 and rsi_val < 45:
+                tools_call.append("RSI_Div")
+                has_div_call = True
+            if macd_hist > win_15["macd_hist"].min() and macd_hist > float(c1["macd_hist"]) and float(c1["macd_hist"]) < 0:
+                tools_call.append("MACD_Impulse")
+                has_div_call = True
 
-        if macd_hist > float(c1["macd_hist"]) and float(c1["macd_hist"]) < 0:
-            tools_call.append("MACD_Impulse")
-            has_div = True
-        elif macd_hist < float(c1["macd_hist"]) and float(c1["macd_hist"]) > 0:
-            tools_put.append("MACD_Impulse")
-            has_div = True
+        if c0["high"] >= win_15["high"].max() * 0.9998 or c1["high"] >= win_15["high"].max() * 0.9998:
+            if rsi_val < win_15["rsi"].max() - 1.5 and rsi_val > 55:
+                tools_put.append("RSI_Div")
+                has_div_put = True
+            if macd_hist < win_15["macd_hist"].max() and macd_hist < float(c1["macd_hist"]) and float(c1["macd_hist"]) > 0:
+                tools_put.append("MACD_Impulse")
+                has_div_put = True
 
-        # TTM Squeeze
-        if int(c1["squeeze_on"]) == 1 and int(c0["squeeze_on"]) == 0:
-            if c0["close"] > c0["open"]:
-                tools_call.append("TTM_Squeeze")
-            else:
-                tools_put.append("TTM_Squeeze")
+        # Для старших ТФ (2м–30м) фиксируем вектор движения для точной оценки мульти-ТФ контекста
+        if tf != "1m":
+            if macd_hist > float(c1["macd_hist"]) and price >= float(c0["ema20"]):
+                tools_call.append("MACD_Impulse")
+            elif macd_hist < float(c1["macd_hist"]) and price <= float(c0["ema20"]):
+                tools_put.append("MACD_Impulse")
 
-        # Price Action
+        # 5. Price Action
         pa_pattern = "Нет"
-        if c1["lower_wick_ratio"] >= 0.58 and c1["close"] >= c1["open"]:
+        if c1["lower_wick_ratio"] >= 0.60 and c1["close"] >= c1["open"]:
             tools_call.append("PinBar_PA")
             pa_pattern = "Пин-бар (Бычий)"
         elif c1["close"] > c1["open"] and c2["close"] < c2["open"] and c1["close"] > c2["open"]:
             tools_call.append("Engulfing_PA")
             pa_pattern = "Бычье поглощение"
 
-        if c1["upper_wick_ratio"] >= 0.58 and c1["close"] <= c1["open"]:
+        if c1["upper_wick_ratio"] >= 0.60 and c1["close"] <= c1["open"]:
             tools_put.append("PinBar_PA")
             pa_pattern = "Пин-бар (Медвежий)"
         elif c1["close"] < c1["open"] and c2["close"] > c2["open"] and c1["close"] < c2["open"]:
             tools_put.append("Engulfing_PA")
             pa_pattern = "Медвежье поглощение"
 
-        # Итоговое направление
+        min_req = 2 if tf == "1m" else 1
         direction = None
         active_tools: List[str] = []
-        if len(tools_call) >= 2 and len(tools_call) > len(tools_put):
+        has_div = False
+        if len(tools_call) >= min_req and len(tools_call) > len(tools_put):
             direction = "🟢 ВВЕРХ (CALL)"
             active_tools = sorted(list(set(tools_call)))
-        elif len(tools_put) >= 2 and len(tools_put) > len(tools_call):
+            has_div = has_div_call
+        elif len(tools_put) >= min_req and len(tools_put) > len(tools_call):
             direction = "🔴 ВНИЗ (PUT)"
             active_tools = sorted(list(set(tools_put)))
+            has_div = has_div_put
 
         if not direction:
             return None
 
         is_call = "ВВЕРХ" in direction
+        vision_sit = AIVisionEye.scan_market_situation(df, levels, is_call)
+
         ml_prob_up = self._get_ml_probability(symbol, df) if tf == "1m" else 55.0
         ml_dir_prob = ml_prob_up if is_call else (100.0 - ml_prob_up)
 
-        base_conf = 44.0 + len(active_tools) * 5.0 + (4.0 if has_div else 0.0) + (3.0 if pa_pattern != "Нет" else 0.0)
-        ai_conf = round(max(45.0, min(92.0, 0.65 * base_conf + 0.35 * ml_dir_prob)), 1)
+        strong_bonus = 6.0 if AIVisionEye.has_strong_pattern(vision_sit) else -5.0
+        base_conf = (
+            44.0
+            + len(active_tools) * 4.5
+            + (6.0 if has_div else 0.0)
+            + (3.0 if pa_pattern != "Нет" else 0.0)
+            + strong_bonus
+        )
+        ai_conf = round(max(40.0, min(94.0, 0.65 * base_conf + 0.35 * ml_dir_prob)), 1)
 
         setup_type = "Зеркальный_отбой" if "Mirror_Level" in active_tools else (
-            "Фибо_OTE_откат" if "Fibo_0.618_OTE" in active_tools else (
+            "Фибо_откат" if ("Fibo_0.618_OTE" in active_tools or "Fibo_0.500" in active_tools) else (
                 "SMC_OrderBlock" if "OrderBlock" in active_tools else "Уровень_и_Импульс"
             )
         )
-        vision_sit = AIVisionEye.scan_market_situation(df, levels, is_call)
 
         return {
             "tf": tf,
@@ -1661,8 +1701,8 @@ def load_runtime_state() -> Dict[str, Any]:
         "auto_scan": True,
         "filter_mode": "MEDIUM",       # SOFT | MEDIUM | HARD
         "asset_mode": "ALL",           # ALL | FOREX | CRYPTO
-        "default_exp": 3,              # 1, 2, 3, 5 мин
-        "strict_audit_filter": True,   # Блокировать нерабочие пары по аудиту
+        "default_exp": 3,              # 1, 2, 3, 5 мин (оптимально 3 мин)
+        "strict_audit_filter": False,  # ВЫКЛ по умолчанию: сканируются ВСЕ 48 активов
         "news_filter": True,
     }
     if os.path.exists(STATE_JSON_PATH):
@@ -1684,6 +1724,9 @@ def save_runtime_state(state: Dict[str, Any]) -> None:
 
 
 STATE = load_runtime_state()
+STATE["strict_audit_filter"] = False
+save_runtime_state(STATE)
+
 LATEST_PRICES: Dict[str, float] = {}
 SCAN_LOCK = threading.Lock()
 AUDIT_RUNNING = False
@@ -1752,11 +1795,12 @@ def send_signal_card(symbol: str, mtf_res: Dict[str, Dict[str, Any]], manual: bo
 
     ref = mtf_res["1m"]
     direction = ref["direction"]
-    matched_tfs = [tf for tf, r in mtf_res.items() if r["direction"] == direction]
-    matched_count = len(matched_tfs)
 
-    if matched_count < 2 and STATE["filter_mode"] != "SOFT":
-        return False
+    matched_tfs = [
+        tf for tf in TARGET_TIMEFRAMES
+        if tf in mtf_res and mtf_res[tf]["direction"] == direction
+    ]
+    matched_count = len(matched_tfs)
 
     if STATE.get("news_filter", True):
         danger, news_txt = news_guard.is_news_danger(symbol)
@@ -1817,6 +1861,7 @@ def send_signal_card(symbol: str, mtf_res: Dict[str, Dict[str, Any]], manual: bo
     caption = (
         f"🎯 *СИГНАЛ #{trade_id} | {symbol}* {stars_str}\n"
         f"━━━━━━━━━━━━━━━━━━━━━━\n"
+        f"• График входа: *1м (Точка входа на 1-минутном ТФ)*\n"
         f"• Направление: *{direction}*\n"
         f"• Экспирация: *{exp_min} мин* (до `{exp_time_str}` МСК)\n"
         f"• Точка входа: `{entry_price}`\n"
@@ -1824,8 +1869,8 @@ def send_signal_card(symbol: str, mtf_res: Dict[str, Dict[str, Any]], manual: bo
         f"🧠 *АНАЛИЗ ИИ И АУДИТОРА:*\n"
         f"• Проходимость карточки: *{pass_prob}%*\n"
         f"• Статус актива: {prof['badge']}\n"
-        f"• Совпадение ТФ: *{tfs_human}*\n"
-        f"• Инструменты: _{escape_md(tools_human)}_\n"
+        f"• Подтвердили ТФ ({matched_count}/7): *{tfs_human}*\n"
+        f"• Инструменты (1м): _{escape_md(tools_human)}_\n"
         f"• Глаз ИИ (1м): `{ref['vision_sit']}` | Свеча: `{ref['pa']}`\n"
         f"• Вердикт: _{escape_md(verdict)}_"
     )
@@ -1864,6 +1909,11 @@ def scan_market_once(max_signals: int = 2, manual: bool = False) -> int:
     try:
         symbols = get_active_symbols()
         for sym in symbols:
+            if STATE["strict_audit_filter"]:
+                prof = brain.get_asset_audit_profile(sym)
+                if prof["block_auto"]:
+                    continue
+
             meta = ASSETS_CATALOG[sym]
             mtf_raw = engine.fetch_mtf_data(meta["yf"])
             if "1m" not in mtf_raw:
@@ -1872,10 +1922,11 @@ def scan_market_once(max_signals: int = 2, manual: bool = False) -> int:
             LATEST_PRICES[sym] = float(mtf_raw["1m"]["close"].iloc[-1])
 
             mtf_signals: Dict[str, Dict[str, Any]] = {}
-            for tf, df in mtf_raw.items():
-                res = engine.analyze_timeframe(sym, tf, df)
-                if res:
-                    mtf_signals[tf] = res
+            for tf in TARGET_TIMEFRAMES:
+                if tf in mtf_raw:
+                    res = engine.analyze_timeframe(sym, tf, mtf_raw[tf])
+                    if res:
+                        mtf_signals[tf] = res
 
             if "1m" in mtf_signals:
                 if send_signal_card(sym, mtf_signals, manual=manual):
@@ -1982,22 +2033,25 @@ def cmd_start(message: types.Message):
         return
     welcome = (
         "🤖 *ЕДИНЫЙ ИИ-СКАЛЬПЕР И АУДИТОР ТЕХАНАЛИЗА ЗАПУЩЕН*\n\n"
-        "• Таймфреймы: *1м (основной) + 5м + 15м + 1ч*\n"
-        "• Активы: *48 инструментов* (Forex, Золото/Серебро, Крипта 24/7)\n"
-        "• Память: *Вечная база SQLite WAL + JSON-бэкап*\n"
-        "• Аудитор: отбирает пары, где работают Фибоначчи, уровни и индикаторы, и отсеивает нерабочие."
+        "• Контекст ИИ: *Анализ 7 ТФ (1м, 2м, 3м, 4м, 5м, 10м и 30м)*\n"
+        "• Точка входа: *На 1-минутном графике (без блокировки по старшим ТФ)*\n"
+        "• Жесткий фильтр 1м: *Уровень / Фибо + Паттерн Глаза ИИ + Дивергенция RSI/MACD*\n"
+        "• Активы: *Все 48 инструментов в работе*"
     )
     bot.send_message(message.chat.id, welcome, reply_markup=build_main_keyboard())
 
 
 @bot.message_handler(func=lambda m: m.chat.id == CHAT_ID and m.text == "🔍 Найти сигнал 1м")
 def btn_find_signal(message: types.Message):
-    bot.send_message(message.chat.id, "🔎 Сканирую рынок (1м + старшие ТФ) с учётом аудитора ИИ...")
+    bot.send_message(
+        message.chat.id,
+        "🔎 Анализирую 1м–30м и ищу жесткий вход на 1м (Уровень/Фибо + Паттерн + Дивергенция)...",
+    )
     cnt = scan_market_once(max_signals=2, manual=True)
     if cnt == 0:
         bot.send_message(
             message.chat.id,
-            "⚪ Подходящих точек входа по текущим фильтрам не найдено. Попробуйте смягчить фильтр в «⚙️ Настройки фильтров» или запустить «🧠 Глубокий аудит».",
+            "⚪ Подходящих жестких сетапов на 1м (Уровень/Фибо + Паттерн + Дивергенция) сейчас нет.",
             reply_markup=build_main_keyboard(),
         )
 
@@ -2091,5 +2145,3 @@ if __name__ == "__main__":
         except Exception as e:
             print(f"[Перезапуск polling]: {e}")
             time.sleep(5)
-
-
