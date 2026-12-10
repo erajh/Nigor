@@ -33,7 +33,7 @@ logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 # ==============================================================================
 # 1. КОНФИГУРАЦИЯ И ВЕЧНАЯ ПАМЯТЬ (SQLite WAL + JSON BACKUP)
 # ==============================================================================
-TELEGRAM_TOKEN = "9235436467:AAEEY9lqhc28y1QaytYDHpXF7GAteXgMv4s"
+TELEGRAM_TOKEN = "9235436467:AAF7wlraGs3rKn4sqK_zlLBoxBzwtV9crKQ"
 CHAT_ID = 6139378752
 
 DATA_DIR = "/app/data" if os.path.isdir("/app/data") and os.access("/app/data", os.W_OK) else "bot_persistent_memory"
