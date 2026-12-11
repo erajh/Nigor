@@ -32,7 +32,7 @@ from aiogram.types import (
 # ==============================================================================
 # 0. НАСТРОЙКИ БОТА, ДОСТУПА И СЕТЕВОГО ПОДКЛЮЧЕНИЯ (BOTHOST)
 # ==============================================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9235436467:AAF7wlraGs3rKn4sqK_zlLBoxBzwtV9crKQ")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9235436467:AAGJrMk9F0dCe_wBtQF5GXy21Cs8I2G4-ng")
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "6139378752"))
 DB_FILE_PATH = os.getenv("DB_FILE_PATH", "ai_eternal_memory.db")
 # Опциональный прокси (если хостинг блокирует прямой доступ к api.telegram.org):
