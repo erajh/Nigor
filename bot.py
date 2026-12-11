@@ -373,7 +373,7 @@ class RiskGuard:
 
 
 # ==============================================================================
-# 4. УМНЫЙ AI-ДВИЖОК АНАЛИЗА ГРАФИКА (МУЛЬТИ-ФИБО M15/M5/M1 + MACD + ADX)
+# 4. УМНЫЙ AI-ДВИЖОК АНАЛИЗА ГРАФИКА (7 СТРАТЕГИЙ S/R + ФИБО КОРРЕКЦИЯ M15/M5/M1)
 # ==============================================================================
 def build_higher_timeframe(df_m1: pd.DataFrame, minutes: int) -> pd.DataFrame:
     if len(df_m1) < minutes * 15:
@@ -450,6 +450,7 @@ def calculate_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def find_levels(df: pd.DataFrame, window: int = 10) -> tuple[list[float], list[float]]:
+    """Находит свежие уровни поддержки и сопротивления (не более 1 предыдущего касания, т.е. допускается 1-е или 2-е)."""
     supports, resistances = [], []
     tolerance = df["atr"].iloc[-2] * 0.25
 
@@ -469,6 +470,7 @@ def find_levels(df: pd.DataFrame, window: int = 10) -> tuple[list[float], list[f
 
 
 def is_fresh_mirror_retest(df: pd.DataFrame, level: float, direction: str, atr: float) -> bool:
+    """Проверяет, что пробой произошёл недавно (3–14 свечей назад) и это именно 1-й ретест."""
     if len(df) < 18:
         return False
 
@@ -483,7 +485,39 @@ def is_fresh_mirror_retest(df: pd.DataFrame, level: float, direction: str, atr: 
         return bool(was_above and broke_below)
 
 
-def calculate_fibo_full_and_ext(df: pd.DataFrame, lookback: int = 35) -> dict:
+def is_failed_mirror_retest_breakout(df: pd.DataFrame, level: float, break_dir: str, atr: float) -> bool:
+    """Проверяет сценарий «Истинный пробой после 1-го ретеста зеркального уровня» (Слом зеркала):
+    - Если break_dir == 'PUT': ранее уровень был пробит ВВЕРХ -> затем цена сделала 1-й ретест сверху (отскочила)
+      -> а теперь на текущей свече c2 импульсно пробила зеркальный уровень обратно ВНИЗ.
+    - Если break_dir == 'CALL': ранее уровень был пробит ВНИЗ -> затем цена сделала 1-й ретест снизу (отбилась)
+      -> а теперь на текущей свече c2 импульсно пробила зеркальный уровень обратно ВВЕРХ.
+    """
+    if len(df) < 22:
+        return False
+
+    prior_window = df.iloc[-18:-3]
+    tol = atr * 0.3
+
+    if break_dir == "PUT":
+        # 1. Был пробой вверх и закрепление выше уровня
+        broke_up = (prior_window["close"] > level + atr * 0.2).any()
+        # 2. Был 1-й ретест сверху (минимум коснулся зоны уровня сверху, но закрытие удержалось выше)
+        retest_candles = prior_window[
+            (prior_window["low"] <= level + tol) & (prior_window["close"] >= level)
+        ]
+        return bool(broke_up and len(retest_candles) >= 1)
+    else:
+        # 1. Был пробой вниз и закрепление ниже уровня
+        broke_down = (prior_window["close"] < level - atr * 0.2).any()
+        # 2. Был 1-й ретест снизу (максимум коснулся зоны уровня снизу, но закрытие удержалось ниже)
+        retest_candles = prior_window[
+            (prior_window["high"] >= level - tol) & (prior_window["close"] <= level)
+        ]
+        return bool(broke_down and len(retest_candles) >= 1)
+
+
+def calculate_fibo_retracement(df: pd.DataFrame, lookback: int = 35) -> dict:
+    """Рассчитывает только классические уровни коррекции Фибоначчи (0.382, 0.500, 0.618)."""
     if df.empty or len(df) < lookback + 2:
         return {}
 
@@ -499,9 +533,6 @@ def calculate_fibo_full_and_ext(df: pd.DataFrame, lookback: int = 35) -> dict:
             "0.382": sh - diff * 0.382,
             "0.500": sh - diff * 0.500,
             "0.618": sh - diff * 0.618,
-            "1.272": sl + diff * 1.272,
-            "1.618": sl + diff * 1.618,
-            "2.618": sl + diff * 2.618,
         }
     else:
         return {
@@ -509,9 +540,6 @@ def calculate_fibo_full_and_ext(df: pd.DataFrame, lookback: int = 35) -> dict:
             "0.382": sl + diff * 0.382,
             "0.500": sl + diff * 0.500,
             "0.618": sl + diff * 0.618,
-            "1.272": sh - diff * 1.272,
-            "1.618": sh - diff * 1.618,
-            "2.618": sh - diff * 2.618,
         }
 
 
@@ -520,9 +548,9 @@ def get_multi_tf_fibo(df_m1: pd.DataFrame) -> dict[str, dict]:
     df_m15 = build_higher_timeframe(df_m1, 15)
 
     return {
-        "M1": calculate_fibo_full_and_ext(df_m1, lookback=35),
-        "M5": calculate_fibo_full_and_ext(df_m5, lookback=28),
-        "M15": calculate_fibo_full_and_ext(df_m15, lookback=24),
+        "M1": calculate_fibo_retracement(df_m1, lookback=35),
+        "M5": calculate_fibo_retracement(df_m5, lookback=28),
+        "M15": calculate_fibo_retracement(df_m15, lookback=24),
     }
 
 
@@ -530,18 +558,16 @@ def match_fibo_zone(
     price_point: float,
     multi_fibo: dict[str, dict],
     tolerance: float,
-    level_keys: list[str] | None = None,
 ) -> tuple[str, float, str] | None:
-    keys_to_check = level_keys or ["0.382", "0.500", "0.618", "1.272", "1.618", "2.618"]
+    """Проверяет совпадение с классическими уровнями коррекции Фибо (0.382, 0.500, 0.618)."""
     for tf_name in ["M15", "M5", "M1"]:
         fibo_data = multi_fibo.get(tf_name, {})
         if not fibo_data:
             continue
-        for k in keys_to_check:
+        for k in ["0.382", "0.500", "0.618"]:
             lvl_val = fibo_data.get(k)
             if lvl_val is not None and abs(price_point - lvl_val) <= tolerance:
-                kind = "Расширение" if float(k) > 1.0 else "Коррекция"
-                return tf_name, float(lvl_val), f"{kind} {k} ({tf_name})"
+                return tf_name, float(lvl_val), f"Коррекция {k} ({tf_name})"
     return None
 
 
@@ -615,7 +641,7 @@ def ai_smart_chart_analysis(
 
     df = df.iloc[-260:].copy()
     df = calculate_indicators(df)
-    c3, c2 = df.iloc[-3], df.iloc[-2]
+    c4, c3, c2 = df.iloc[-4], df.iloc[-3], df.iloc[-2]
     atr = c2["atr"]
     if pd.isna(atr) or pd.isna(c2["atr_ma"]) or c2["atr_ma"] == 0:
         return None
@@ -626,6 +652,7 @@ def ai_smart_chart_analysis(
 
     tolerance = atr * 0.25
     supports, resistances = find_levels(df)
+    all_levels = list(dict.fromkeys(supports + resistances))
     multi_fibo = get_multi_tf_fibo(df)
     has_vol = bool(c2["has_vol"])
 
@@ -644,13 +671,13 @@ def ai_smart_chart_analysis(
     criteria_flags = {
         "Уровень S/R": False,
         "Свечной паттерн": False,
-        "Фильтр BB/RSI": False,
+        "Фильтр BB/RSI/ADX": False,
         "Подтверждение объёмом/импульсом": False,
-        "Фибо (коррекция + расширение) или Дивергенция": False,
+        "Фибо коррекция или Дивергенция": False,
     }
 
     # ==========================================================================
-    # ЗАКОНОМЕРСТЬ 1: ЛОЖНЫЙ ПРОБОЙ
+    # ЗАКОНОМЕРСТЬ 1: ЛОЖНЫЙ ПРОБОЙ (СБОР ЛИКВИДНОСТИ)
     # ==========================================================================
     if pat_dir == "CALL":
         for sup in supports:
@@ -663,7 +690,7 @@ def ai_smart_chart_analysis(
                     expiration_min = 2 if atr_ratio >= 1.2 else 3
                     criteria_flags["Уровень S/R"] = True
                     criteria_flags["Свечной паттерн"] = True
-                    criteria_flags["Фильтр BB/RSI"] = True
+                    criteria_flags["Фильтр BB/RSI/ADX"] = True
                     criteria_flags["Подтверждение объёмом/импульсом"] = True
                     score = 4
 
@@ -671,11 +698,11 @@ def ai_smart_chart_analysis(
                     extra = ""
                     if fibo_hit:
                         score = 5
-                        criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
+                        criteria_flags["Фибо коррекция или Дивергенция"] = True
                         extra += f" Вынос пришёлся точно в зону Фибо {fibo_hit[2]} ({fibo_hit[1]:.5f})."
                     if c2["rsi"] < 32 or has_divergence(df, "CALL"):
                         score = 5
-                        criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
+                        criteria_flags["Фибо коррекция или Дивергенция"] = True
                         extra += " Ситуация усилена перепроданностью и дивергенцией по индикаторам."
 
                     ai_description = (
@@ -697,7 +724,7 @@ def ai_smart_chart_analysis(
                     expiration_min = 2 if atr_ratio >= 1.2 else 3
                     criteria_flags["Уровень S/R"] = True
                     criteria_flags["Свечной паттерн"] = True
-                    criteria_flags["Фильтр BB/RSI"] = True
+                    criteria_flags["Фильтр BB/RSI/ADX"] = True
                     criteria_flags["Подтверждение объёмом/импульсом"] = True
                     score = 4
 
@@ -705,11 +732,11 @@ def ai_smart_chart_analysis(
                     extra = ""
                     if fibo_hit:
                         score = 5
-                        criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
+                        criteria_flags["Фибо коррекция или Дивергенция"] = True
                         extra += f" Ложный закол совпал с уровнем Фибо {fibo_hit[2]} ({fibo_hit[1]:.5f})."
                     if c2["rsi"] > 68 or has_divergence(df, "PUT"):
                         score = 5
-                        criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
+                        criteria_flags["Фибо коррекция или Дивергенция"] = True
                         extra += " Дополнительно зафиксирована зона перекупленности / медвежья дивергенция."
 
                     ai_description = (
@@ -720,7 +747,7 @@ def ai_smart_chart_analysis(
                     break
 
     # ==========================================================================
-    # ЗАКОНОМЕРСТЬ 2: ЗЕРКАЛЬНЫЙ УРОВЕНЬ
+    # ЗАКОНОМЕРСТЬ 2: ЗЕРКАЛЬНЫЙ УРОВЕНЬ (ПРОБОЙ + 1-Й РЕТЕСТ ПО ТРЕНДУ)
     # ==========================================================================
     if not setup_type and pat_dir == "CALL" and c2["close"] > c2["ema50"]:
         for res in resistances:
@@ -731,7 +758,7 @@ def ai_smart_chart_analysis(
             ):
                 retest_weak = (c3["volume"] < c2["vol_ma"]) if has_vol else (abs(c3["close"] - c3["open"]) < atr * 0.85)
                 if retest_weak and c2["macd_hist"] > c3["macd_hist"]:
-                    setup_type = "Зеркальный уровень (Ретест)"
+                    setup_type = "Зеркальный уровень (1-й ретест)"
                     direction = "CALL"
                     active_level = res
                     expiration_min = 3 if atr_ratio >= 1.1 else 4
@@ -741,19 +768,17 @@ def ai_smart_chart_analysis(
                     score = 3
 
                     fibo_note = ""
-                    fibo_hit = match_fibo_zone(
-                        c2["low"], multi_fibo, tolerance * 1.6, level_keys=["0.382", "0.500", "0.618"]
-                    )
+                    fibo_hit = match_fibo_zone(c2["low"], multi_fibo, tolerance * 1.6)
                     if fibo_hit:
                         score += 1
-                        criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
+                        criteria_flags["Фибо коррекция или Дивергенция"] = True
                         fibo_note = f" Уровень точно совпадает с сеткой Фибо {fibo_hit[2]} ({fibo_hit[1]:.5f})."
 
                     if c2["ema50"] > c2["ema200"] or (c2["adx"] >= 22 and c2["plus_di"] > c2["minus_di"]):
                         score = min(5, score + 1)
 
                     ai_description = (
-                        f"В условиях восходящего тренда (выше EMA 50, ADX {c2['adx']:.1f}) цена выполнила первый ретест сверху "
+                        f"В условиях восходящего тренда (выше EMA 50, ADX {c2['adx']:.1f}) цена выполнила 1-й ретест сверху "
                         f"свежепробитого сопротивления {res:.5f}, ставшего поддержкой.{fibo_note} "
                         f"Откат прошёл на затухающем импульсе, после чего сформировался паттерн "
                         f"«{pattern_name}» и разворот гистограммы MACD вверх."
@@ -769,7 +794,7 @@ def ai_smart_chart_analysis(
             ):
                 retest_weak = (c3["volume"] < c2["vol_ma"]) if has_vol else (abs(c3["close"] - c3["open"]) < atr * 0.85)
                 if retest_weak and c2["macd_hist"] < c3["macd_hist"]:
-                    setup_type = "Зеркальный уровень (Ретест)"
+                    setup_type = "Зеркальный уровень (1-й ретест)"
                     direction = "PUT"
                     active_level = sup
                     expiration_min = 3 if atr_ratio >= 1.1 else 4
@@ -779,26 +804,304 @@ def ai_smart_chart_analysis(
                     score = 3
 
                     fibo_note = ""
-                    fibo_hit = match_fibo_zone(
-                        c2["high"], multi_fibo, tolerance * 1.6, level_keys=["0.382", "0.500", "0.618"]
-                    )
+                    fibo_hit = match_fibo_zone(c2["high"], multi_fibo, tolerance * 1.6)
                     if fibo_hit:
                         score += 1
-                        criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
+                        criteria_flags["Фибо коррекция или Дивергенция"] = True
                         fibo_note = f" Точка отбоя усилена сеткой Фибо {fibo_hit[2]} ({fibo_hit[1]:.5f})."
 
                     if c2["ema50"] < c2["ema200"] or (c2["adx"] >= 22 and c2["minus_di"] > c2["plus_di"]):
                         score = min(5, score + 1)
 
                     ai_description = (
-                        f"На нисходящем тренде (ниже EMA 50, ADX {c2['adx']:.1f}) цена выполнила первый ретест снизу "
+                        f"На нисходящем тренде (ниже EMA 50, ADX {c2['adx']:.1f}) цена выполнила 1-й ретест снизу "
                         f"свежепробитой поддержки {sup:.5f} (зеркальный уровень).{fibo_note} Покупатели "
                         f"не смогли вернуть цену выше, закрылся паттерн «{pattern_name}»."
                     )
                     break
 
     # ==========================================================================
-    # ЗАКОНОМЕРСТЬ 3: ИСТИННЫЙ ПРОБОЙ
+    # ЗАКОНОМЕРСТЬ 3: ИСТИННЫЙ ПРОБОЙ ПОСЛЕ 1-ГО РЕТЕСТА ЗЕРКАЛЬНОГО УРОВНЯ
+    # (СЛОМ ЗЕРКАЛЬНОГО УРОВНЯ / ЛОВУШКА НА РЕТЕСТЕ)
+    # ==========================================================================
+    if not setup_type:
+        # Обратный пробой вниз после неудавшегося 1-го ретеста сверху (PUT)
+        for lvl in all_levels:
+            if (
+                c2["open"] >= lvl - tolerance * 0.5
+                and c2["close"] < lvl - atr * 0.18
+                and body2 >= atr * 0.85
+                and lo_wick2 <= body2 * 0.25
+                and is_failed_mirror_retest_breakout(df, lvl, "PUT", atr)
+                and 28 <= c2["rsi"] <= 52
+            ):
+                vol_confirm = (c2["volume"] > c2["vol_ma"] * 1.15) if has_vol else (body2 > abs(c3["close"] - c3["open"]) * 1.25)
+                if vol_confirm:
+                    setup_type = "Истинный пробой после 1-го ретеста зеркала"
+                    direction = "PUT"
+                    pattern_name = "Слом зеркального уровня (Ловушка)"
+                    active_level = lvl
+                    expiration_min = 4
+                    criteria_flags["Уровень S/R"] = True
+                    criteria_flags["Фильтр BB/RSI/ADX"] = True
+                    criteria_flags["Подтверждение объёмом/импульсом"] = True
+                    score = 4
+
+                    if c2["adx"] >= 22 and c2["minus_di"] > c2["plus_di"] and c2["macd_hist"] < c3["macd_hist"]:
+                        score = 5
+
+                    ai_description = (
+                        f"Уровень {lvl:.5f} ранее был пробит вверх и удержал 1-й ретест как зеркальная поддержка, "
+                        f"но покупатели не смогли развить рост. Полнотелая медвежья свеча импульсно пробила "
+                        f"зеркальный уровень обратно вниз на повышенном объёме (ADX {c2['adx']:.1f}), закрыв "
+                        f"покупателей с ретеста в ловушке."
+                    )
+                    break
+
+    if not setup_type:
+        # Обратный пробой вверх после неудавшегося 1-го ретеста снизу (CALL)
+        for lvl in all_levels:
+            if (
+                c2["open"] <= lvl + tolerance * 0.5
+                and c2["close"] > lvl + atr * 0.18
+                and body2 >= atr * 0.85
+                and up_wick2 <= body2 * 0.25
+                and is_failed_mirror_retest_breakout(df, lvl, "CALL", atr)
+                and 48 <= c2["rsi"] <= 72
+            ):
+                vol_confirm = (c2["volume"] > c2["vol_ma"] * 1.15) if has_vol else (body2 > abs(c3["close"] - c3["open"]) * 1.25)
+                if vol_confirm:
+                    setup_type = "Истинный пробой после 1-го ретеста зеркала"
+                    direction = "CALL"
+                    pattern_name = "Слом зеркального уровня (Ловушка)"
+                    active_level = lvl
+                    expiration_min = 4
+                    criteria_flags["Уровень S/R"] = True
+                    criteria_flags["Фильтр BB/RSI/ADX"] = True
+                    criteria_flags["Подтверждение объёмом/импульсом"] = True
+                    score = 4
+
+                    if c2["adx"] >= 22 and c2["plus_di"] > c2["minus_di"] and c2["macd_hist"] > c3["macd_hist"]:
+                        score = 5
+
+                    ai_description = (
+                        f"Уровень {lvl:.5f} после первичного пробоя вниз отработал 1-й ретест как зеркальное "
+                        f"сопротивление, однако продавцы потеряли контроль. Крупная бычья свеча импульсно "
+                        f"пробила уровень обратно вверх (ADX {c2['adx']:.1f}), активировав стоп-лоссы продавцов."
+                    )
+                    break
+
+    # ==========================================================================
+    # ЗАКОНОМЕРСТЬ 4: ПОДЖАТИЕ К УРОВНЮ + ПРОБОЙ (LEVEL COMPRESSION / SQUEEZE)
+    # ==========================================================================
+    if not setup_type:
+        recent_4 = df.iloc[-6:-2]
+        for res in resistances:
+            lows_rising = (
+                recent_4["low"].iloc[-1] > recent_4["low"].iloc[0]
+                and (recent_4["high"] <= res + tolerance).all()
+                and (res - recent_4["close"].iloc[-1]) <= atr * 0.6
+            )
+            if (
+                lows_rising
+                and c2["close"] > res + atr * 0.12
+                and body2 >= atr * 0.65
+                and up_wick2 <= body2 * 0.3
+                and c2["close"] > c2["ema50"]
+                and c2["adx"] >= 20
+                and c2["plus_di"] > c2["minus_di"]
+            ):
+                setup_type = "Поджатие к уровню + пробой"
+                direction = "CALL"
+                pattern_name = "Выход из поджатия (Squeeze)"
+                active_level = res
+                expiration_min = 4
+                criteria_flags["Уровень S/R"] = True
+                criteria_flags["Свечной паттерн"] = True
+                criteria_flags["Фильтр BB/RSI/ADX"] = True
+                criteria_flags["Подтверждение объёмом/импульсом"] = True
+                score = 4
+
+                if c2["macd_hist"] > c3["macd_hist"] and (not has_vol or c2["volume"] > c2["vol_ma"] * 1.15):
+                    score = 5
+
+                ai_description = (
+                    f"Покупатели плавно поджимали цену к сопротивлению {res:.5f} серией повышающихся "
+                    f"минимумов (накопление энергии), после чего последовал импульсный пробой вверх "
+                    f"(ADX {c2['adx']:.1f}, +DI доминирует). Ликвидность продавцов на уровне исчерпана."
+                )
+                break
+
+    if not setup_type:
+        recent_4 = df.iloc[-6:-2]
+        for sup in supports:
+            highs_falling = (
+                recent_4["high"].iloc[-1] < recent_4["high"].iloc[0]
+                and (recent_4["low"] >= sup - tolerance).all()
+                and (recent_4["close"].iloc[-1] - sup) <= atr * 0.6
+            )
+            if (
+                highs_falling
+                and c2["close"] < sup - atr * 0.12
+                and body2 >= atr * 0.65
+                and lo_wick2 <= body2 * 0.3
+                and c2["close"] < c2["ema50"]
+                and c2["adx"] >= 20
+                and c2["minus_di"] > c2["plus_di"]
+            ):
+                setup_type = "Поджатие к уровню + пробой"
+                direction = "PUT"
+                pattern_name = "Выход из поджатия (Squeeze)"
+                active_level = sup
+                expiration_min = 4
+                criteria_flags["Уровень S/R"] = True
+                criteria_flags["Свечной паттерн"] = True
+                criteria_flags["Фильтр BB/RSI/ADX"] = True
+                criteria_flags["Подтверждение объёмом/импульсом"] = True
+                score = 4
+
+                if c2["macd_hist"] < c3["macd_hist"] and (not has_vol or c2["volume"] > c2["vol_ma"] * 1.15):
+                    score = 5
+
+                ai_description = (
+                    f"Продавцы плавно поджимали цену к поддержке {sup:.5f} серией понижающихся "
+                    f"максимумов, после чего последовал чистый импульсный пробой вниз "
+                    f"(ADX {c2['adx']:.1f}, -DI доминирует). Защита покупателей на уровне сломлена."
+                )
+                break
+
+    # ==========================================================================
+    # ЗАКОНОМЕРСТЬ 5: ВНУТРЕННИЙ БАР НА УРОВНЕ S/R С ВЫХОДОМ (INSIDE BAR BREAKOUT)
+    # Материнская свеча c4 упирается в уровень -> c3 полностью внутри c4 -> c2 пробивает c4
+    # ==========================================================================
+    if not setup_type:
+        is_inside_bar = (c3["high"] <= c4["high"]) and (c3["low"] >= c4["low"])
+        if is_inside_bar:
+            # Отбой вверх от поддержки через внутренний бар
+            for sup in supports:
+                if (
+                    abs(min(c4["low"], c3["low"]) - sup) <= tolerance
+                    and c2["close"] > c4["high"]
+                    and c2["close"] > sup
+                    and c2["rsi"] < 55
+                ):
+                    setup_type = "Внутренний бар на уровне (Выход вверх)"
+                    direction = "CALL"
+                    pattern_name = "Inside Bar Breakout (Бычий)"
+                    active_level = sup
+                    expiration_min = 3
+                    criteria_flags["Уровень S/R"] = True
+                    criteria_flags["Свечной паттерн"] = True
+                    criteria_flags["Подтверждение объёмом/импульсом"] = True
+                    score = 4
+
+                    fibo_hit = match_fibo_zone(min(c4["low"], c3["low"]), multi_fibo, tolerance * 1.5)
+                    if fibo_hit or c2["macd_hist"] > c3["macd_hist"]:
+                        score = 5
+                        if fibo_hit:
+                            criteria_flags["Фибо коррекция или Дивергенция"] = True
+
+                    ai_description = (
+                        f"На свежей поддержке {sup:.5f} сформировалась модель «Внутренний бар» (сжатие "
+                        f"диапазона внутри материнской свечи), после чего сигнальная свеча импульсно "
+                        f"пробила максимум модели вверх с подтверждением по MACD."
+                    )
+                    break
+
+            # Отбой вниз от сопротивления через внутренний бар
+            if not setup_type:
+                for res in resistances:
+                    if (
+                        abs(max(c4["high"], c3["high"]) - res) <= tolerance
+                        and c2["close"] < c4["low"]
+                        and c2["close"] < res
+                        and c2["rsi"] > 45
+                    ):
+                        setup_type = "Внутренний бар на уровне (Выход вниз)"
+                        direction = "PUT"
+                        pattern_name = "Inside Bar Breakout (Медвежий)"
+                        active_level = res
+                        expiration_min = 3
+                        criteria_flags["Уровень S/R"] = True
+                        criteria_flags["Свечной паттерн"] = True
+                        criteria_flags["Подтверждение объёмом/импульсом"] = True
+                        score = 4
+
+                        fibo_hit = match_fibo_zone(max(c4["high"], c3["high"]), multi_fibo, tolerance * 1.5)
+                        if fibo_hit or c2["macd_hist"] < c3["macd_hist"]:
+                            score = 5
+                            if fibo_hit:
+                                criteria_flags["Фибо коррекция или Дивергенция"] = True
+
+                        ai_description = (
+                            f"На свежем сопротивлении {res:.5f} образовался «Внутренний бар» (накопление), "
+                            f"после чего цена импульсно вышла вниз за минимум материнской свечи."
+                        )
+                        break
+
+    # ==========================================================================
+    # ЗАКОНОМЕРСТЬ 6: КЛАССИЧЕСКИЙ ОТБОЙ ОТ СВЕЖЕГО УРОВНЯ ВО ФЛЭТЕ (1–2 КАСАНИЕ)
+    # ==========================================================================
+    if not setup_type and pat_dir == "CALL" and c2["adx"] < 23:
+        for sup in supports:
+            if abs(c2["low"] - sup) <= tolerance and c2["close"] > sup and c2["rsi"] <= 38:
+                setup_type = "Классический отбой от поддержки (Флэт)"
+                direction = "CALL"
+                active_level = sup
+                expiration_min = 3
+                criteria_flags["Уровень S/R"] = True
+                criteria_flags["Свечной паттерн"] = True
+                criteria_flags["Фильтр BB/RSI/ADX"] = True
+                score = 3
+
+                fibo_note = ""
+                fibo_hit = match_fibo_zone(c2["low"], multi_fibo, tolerance * 1.5)
+                if fibo_hit:
+                    score += 1
+                    criteria_flags["Фибо коррекция или Дивергенция"] = True
+                    fibo_note = f" Поддержка усилена уровнем Фибо {fibo_hit[2]} ({fibo_hit[1]:.5f})."
+                if c2["macd_hist"] > c3["macd_hist"] or has_divergence(df, "CALL"):
+                    score = min(5, score + 1)
+                    criteria_flags["Подтверждение объёмом/импульсом"] = True
+
+                ai_description = (
+                    f"В условиях спокойного бокового рынка (ADX {c2['adx']:.1f} < 23) цена коснулась "
+                    f"свежей поддержки {sup:.5f} (1–2 касание) в зоне перепроданности RSI ({c2['rsi']:.1f}) и "
+                    f"сформировала разворотный паттерн «{pattern_name}».{fibo_note} Ожидается отскок в центр диапазона."
+                )
+                break
+
+    elif not setup_type and pat_dir == "PUT" and c2["adx"] < 23:
+        for res in resistances:
+            if abs(c2["high"] - res) <= tolerance and c2["close"] < res and c2["rsi"] >= 62:
+                setup_type = "Классический отбой от сопротивления (Флэт)"
+                direction = "PUT"
+                active_level = res
+                expiration_min = 3
+                criteria_flags["Уровень S/R"] = True
+                criteria_flags["Свечной паттерн"] = True
+                criteria_flags["Фильтр BB/RSI/ADX"] = True
+                score = 3
+
+                fibo_note = ""
+                fibo_hit = match_fibo_zone(c2["high"], multi_fibo, tolerance * 1.5)
+                if fibo_hit:
+                    score += 1
+                    criteria_flags["Фибо коррекция или Дивергенция"] = True
+                    fibo_note = f" Сопротивление усилено уровнем Фибо {fibo_hit[2]} ({fibo_hit[1]:.5f})."
+                if c2["macd_hist"] < c3["macd_hist"] or has_divergence(df, "PUT"):
+                    score = min(5, score + 1)
+                    criteria_flags["Подтверждение объёмом/импульсом"] = True
+
+                ai_description = (
+                    f"В условиях бокового диапазона (ADX {c2['adx']:.1f} < 23) цена упёрлась в свежее "
+                    f"сопротивление {res:.5f} (1–2 касание) на перекупленности RSI ({c2['rsi']:.1f}) и закрыла "
+                    f"паттерн «{pattern_name}».{fibo_note} Ожидается откат от границы канала."
+                )
+                break
+
+    # ==========================================================================
+    # ЗАКОНОМЕРСТЬ 7: ИСТИННЫЙ ИМПУЛЬСНЫЙ ПРОБОЙ С ЗАКРЕПЛЕНИЕМ
     # ==========================================================================
     if not setup_type:
         for res in resistances:
@@ -812,44 +1115,24 @@ def ai_smart_chart_analysis(
             ):
                 vol_confirm = (c2["volume"] > c2["vol_ma"] * 1.2) if has_vol else (body2 > abs(c3["close"] - c3["open"]) * 1.3)
                 if vol_confirm:
-                    hard_ext_hit = match_fibo_zone(
-                        c2["close"], multi_fibo, tolerance * 1.2, level_keys=["1.618", "2.618"]
-                    )
-                    if hard_ext_hit:
-                        continue
-
                     setup_type = "Истинный пробой сопротивления"
                     direction = "CALL"
                     pattern_name = "Полнотелая пробойная свеча"
                     active_level = res
                     expiration_min = 4 if atr_ratio < 1.2 else 5
                     criteria_flags["Уровень S/R"] = True
-                    criteria_flags["Фильтр BB/RSI"] = True
+                    criteria_flags["Фильтр BB/RSI/ADX"] = True
                     criteria_flags["Подтверждение объёмом/импульсом"] = True
                     score = 4 if c2["macd_hist"] > c3["macd_hist"] else 3
 
-                    ext_target_note = ""
-                    found_target = False
-                    for tf_n in ["M15", "M5", "M1"]:
-                        for ext_k in ["1.272", "1.618", "2.618"]:
-                            ext_val = multi_fibo.get(tf_n, {}).get(ext_k)
-                            if ext_val and ext_val > c2["close"] + atr * 0.8:
-                                fibo_hit = (tf_n, ext_val, f"Цель расширения {ext_k} ({tf_n})")
-                                ext_target_note = f" Свободный запас хода открыт до расширения Фибо {ext_k} ({tf_n}: {ext_val:.5f})."
-                                found_target = True
-                                break
-                        if found_target:
-                            break
-
                     if c2["ema20"] > c2["ema50"] > c2["ema200"] or (c2["adx"] >= 25 and c2["plus_di"] > c2["minus_di"]):
                         score = 5
-                        criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
 
                     ai_description = (
                         f"Зафиксирован истинный импульсный пробой сопротивления {res:.5f} (ADX {c2['adx']:.1f}). "
                         f"Свеча открылась под уровнем и уверенно закрылась выше него полнотелым "
                         f"импульсом без верхней тени торможения, на повышенном объёме и без "
-                        f"критической перекупленности RSI ({c2['rsi']:.1f}).{ext_target_note}"
+                        f"критической перекупленности RSI ({c2['rsi']:.1f})."
                     )
                     break
 
@@ -865,43 +1148,23 @@ def ai_smart_chart_analysis(
             ):
                 vol_confirm = (c2["volume"] > c2["vol_ma"] * 1.2) if has_vol else (body2 > abs(c3["close"] - c3["open"]) * 1.3)
                 if vol_confirm:
-                    hard_ext_hit = match_fibo_zone(
-                        c2["close"], multi_fibo, tolerance * 1.2, level_keys=["1.618", "2.618"]
-                    )
-                    if hard_ext_hit:
-                        continue
-
                     setup_type = "Истинный пробой поддержки"
                     direction = "PUT"
                     pattern_name = "Полнотелая пробойная свеча"
                     active_level = sup
                     expiration_min = 4 if atr_ratio < 1.2 else 5
                     criteria_flags["Уровень S/R"] = True
-                    criteria_flags["Фильтр BB/RSI"] = True
+                    criteria_flags["Фильтр BB/RSI/ADX"] = True
                     criteria_flags["Подтверждение объёмом/импульсом"] = True
                     score = 4 if c2["macd_hist"] < c3["macd_hist"] else 3
 
-                    ext_target_note = ""
-                    found_target = False
-                    for tf_n in ["M15", "M5", "M1"]:
-                        for ext_k in ["1.272", "1.618", "2.618"]:
-                            ext_val = multi_fibo.get(tf_n, {}).get(ext_k)
-                            if ext_val and ext_val < c2["close"] - atr * 0.8:
-                                fibo_hit = (tf_n, ext_val, f"Цель расширения {ext_k} ({tf_n})")
-                                ext_target_note = f" Свободный запас хода открыт до расширения Фибо {ext_k} ({tf_n}: {ext_val:.5f})."
-                                found_target = True
-                                break
-                        if found_target:
-                            break
-
                     if c2["ema20"] < c2["ema50"] < c2["ema200"] or (c2["adx"] >= 25 and c2["minus_di"] > c2["plus_di"]):
                         score = 5
-                        criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
 
                     ai_description = (
                         f"Зафиксирован истинный пробой поддержки {sup:.5f} вниз (ADX {c2['adx']:.1f}). Крупная медвежья "
                         f"свеча уверенно закрепилась под уровнем на растущем импульсе (RSI {c2['rsi']:.1f}), "
-                        f"отсутствует нижняя тень откупа.{ext_target_note}"
+                        f"отсутствует нижняя тень откупа."
                     )
                     break
 
@@ -951,7 +1214,7 @@ def render_signal_chart(signal: dict) -> bytes:
     for axis in (ax, ax_macd, ax_adx):
         axis.set_facecolor("#0f172a")
 
-    # --- ПАНЕЛЬ 1: СВЕЧНОЙ ГРАФИК, УРОВНИ, ФИБО И ТОЧКА ВХОДА ---
+    # --- ПАНЕЛЬ 1: СВЕЧНОЙ ГРАФИК, УРОВНИ, КОРРЕКЦИЯ ФИБО И ТОЧКА ВХОДА ---
     for idx, row in df.iterrows():
         color = "#22c55e" if row["close"] >= row["open"] else "#ef4444"
         ax.plot([idx, idx], [row["low"], row["high"]], color=color, linewidth=1.1, zorder=2)
@@ -1313,7 +1576,7 @@ def format_signal_card(signal: dict, signal_id: int, result_block: str = "") -> 
     )
     fibo_hit = signal.get("fibo_hit")
     fibo_line = (
-        f"📐 **Фибо-уровень:** {fibo_hit[2]} (`{fibo_hit[1]:.5f}`)\n"
+        f"📐 **Фибо-коррекция:** {fibo_hit[2]} (`{fibo_hit[1]:.5f}`)\n"
         if fibo_hit
         else ""
     )
@@ -1496,11 +1759,18 @@ async def cmd_start(message: types.Message) -> None:
 
     status_txt = "🟢 ВКЛЮЧЕН" if AUTO_SCAN_ACTIVE else "⚪ ВЫКЛЮЧЕН"
     await message.answer(
-        "🤖 **AI-Анализатор (Binance + Bybit/OKX + Dukascopy Bank) запущен!**\n\n"
+        "🤖 **AI-Анализатор (7 стратегий по уровням S/R) запущен!**\n\n"
         f"• Автопоиск ситуации каждые 5 сек: **{status_txt}**\n"
-        "• Криптовалюты (15 пар): прямой поток с **Binance Spot** (резерв **Bybit / OKX**).\n"
-        "• Форекс и металлы (29 пар, включая GBP/AUD и золото): прямой тиковый фид **Dukascopy Bank SA** без Yahoo Finance и без лимитов.\n"
-        "• Индикаторы на графике: **EMA 50**, **Bollinger Bands**, **Фибоначчи (M15/M5/M1)**, **MACD (6, 13, 4)** и **ADX (14)**.\n\n"
+        "• Активные стратегии по уровням:\n"
+        "  1️⃣ Ложный пробой (сбор ликвидности)\n"
+        "  2️⃣ Зеркальный уровень (строго 1-й ретест по тренду)\n"
+        "  3️⃣ Истинный пробой после 1-го ретеста зеркала (Слом зеркала)\n"
+        "  4️⃣ Поджатие к уровню + пробой (Squeeze)\n"
+        "  5️⃣ Внутренний бар на уровне S/R с выходом\n"
+        "  6️⃣ Классический отбой от свежего уровня во флэте (1–2 касание)\n"
+        "  7️⃣ Истинный импульсный пробой с закреплением\n"
+        "• Сетка Фибоначчи: **M15, M5 и M1** (классическая коррекция **0.382 / 0.500 / 0.618**).\n"
+        "• На графике: **EMA 50**, **Bollinger Bands**, **Фибо**, **MACD (6,13,4)** и **ADX (14)**.\n\n"
         "Используйте **«▶️ Старт автопоиска (5 сек)»** или **«🔍 Найти сигнал»**.",
         reply_markup=get_main_keyboard(),
         parse_mode="Markdown",
@@ -1518,7 +1788,7 @@ async def handle_toggle_autoscan(message: types.Message) -> None:
         analytics_db.set_state("auto_scan_active", "1")
         await message.answer(
             "🟢 **Автопоиск запущен!**\n"
-            "Бот сканирует криптовалюты через **Binance/Bybit/OKX** и Форекс/металлы через **Dukascopy Bank** каждые **5 секунд** по таймфреймам M1, M5 и M15.",
+            "Бот сканирует криптовалюты через **Binance/Bybit/OKX** и Форекс/металлы через **Dukascopy Bank** каждые **5 секунд** по 7 стратегиям уровней.",
             reply_markup=get_main_keyboard(),
             parse_mode="Markdown",
         )
@@ -1544,7 +1814,7 @@ async def handle_find_signal(message: types.Message) -> None:
         return
 
     wait_msg = await message.answer(
-        "⏳ **AI сканирует рынок (Binance/Bybit + Dukascopy Bank, M1 / M5 / M15, 44 пары)...**",
+        "⏳ **AI сканирует рынок (7 стратегий S/R, M1 / M5 / M15, 44 пары)...**",
         parse_mode="Markdown",
     )
 
@@ -1556,8 +1826,7 @@ async def handle_find_signal(message: types.Message) -> None:
 
     if not best_signal:
         await message.answer(
-            "📭 **Сейчас нет чистых сигналов по жёстким закономерностям.**\n"
-            "Рынок не подтвердил ни ложный пробой, ни свежий зеркальный уровень, ни истинный пробой. "
+            "📭 **Сейчас нет чистых сигналов по 7 стратегиям уровней.**\n"
             "Включите **«▶️ Старт автопоиска (5 сек)»**, чтобы бот сам поймал момент входа."
         )
         return
