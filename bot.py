@@ -1,17 +1,19 @@
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+import gc
 import io
 import json
+import lzma
 import os
 import shutil
 import socket
 import sqlite3
+import struct
 import time
 import urllib.request
 import aiohttp
 import numpy as np
 import pandas as pd
-import yfinance as yf
 
 # Библиотеки для отрисовки графика
 import matplotlib
@@ -35,13 +37,11 @@ from aiogram.types import (
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9235436467:AAGJrMk9F0dCe_wBtQF5GXy21Cs8I2G4-ng")
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "6139378752"))
 DB_FILE_PATH = os.getenv("DB_FILE_PATH", "ai_eternal_memory.db")
-# Опциональный прокси (если хостинг блокирует прямой доступ к api.telegram.org):
-# Пример: http://user:pass@ip:port или socks5://user:pass@ip:port
 TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY", "").strip()
 AUTO_SCAN_INTERVAL_SEC = 5  # Интервал автообновления поиска ситуации (5 секунд)
 
 # ==============================================================================
-# 1. БАЗА ТОРГОВЫХ АКТИВОВ (BINANCE ДЛЯ КРИПТОВАЛЮТ + YAHOO BATCH ДЛЯ ФОРЕКС/МЕТАЛЛОВ)
+# 1. БАЗА ТОРГОВЫХ АКТИВОВ (BINANCE/BYBIT/OKX ДЛЯ КРИПТЫ + DUKASCOPY ДЛЯ ФОРЕКС)
 # ==============================================================================
 TRADING_ASSETS = {
     "FOREX_MAJORS": [
@@ -63,11 +63,6 @@ TRADING_ASSETS = {
 }
 
 CRYPTO_SET = set(TRADING_ASSETS["CRYPTO"])
-FOREX_METALS_LIST = (
-    TRADING_ASSETS["FOREX_MAJORS"]
-    + TRADING_ASSETS["FOREX_CROSSES"]
-    + TRADING_ASSETS["METALS"]
-)
 ALL_ASSETS = [item for sublist in TRADING_ASSETS.values() for item in sublist]
 
 
@@ -75,31 +70,33 @@ def is_crypto_asset(asset: str) -> bool:
     return asset in CRYPTO_SET or asset.endswith("/USDT")
 
 
-def to_binance_symbol(asset: str) -> str:
-    """Преобразует BTC/USDT -> BTCUSDT для публичного API Binance."""
+def to_exchange_symbol(asset: str) -> str:
+    """Преобразует BTC/USDT -> BTCUSDT."""
     return asset.replace("/", "").upper()
 
 
-def to_yahoo_ticker(asset: str) -> str:
-    """Преобразует валютные пары и металлы в официальный тикер Yahoo Finance."""
-    special_map = {
-        "XAU/USD": "GC=F",
-        "XAG/USD": "SI=F",
-    }
-    if asset in special_map:
-        return special_map[asset]
-    return asset.replace("/", "") + "=X"
+def to_okx_inst_id(asset: str) -> str:
+    """Преобразует BTC/USDT -> BTC-USDT для OKX API."""
+    return asset.replace("/", "-").upper()
+
+
+def to_dukascopy_symbol(asset: str) -> str:
+    """Преобразует EUR/USD -> EURUSD для прямого тикового фида Dukascopy Bank SA."""
+    return asset.replace("/", "").upper()
+
+
+def get_dukascopy_point_divisor(asset: str) -> float:
+    """Делитель пунктов для бинарных тиков Dukascopy."""
+    if asset.endswith("/JPY") or asset in {"XAU/USD", "XAG/USD"}:
+        return 1000.0
+    return 100000.0
 
 
 # ==============================================================================
 # 2. ВЕЧНАЯ ПАМЯТЬ И AI-АНАЛИЗАТОР СТАТИСТИКИ (SQLITE WAL + BACKUP)
 # ==============================================================================
 class AIAnalyticsTracker:
-    """Вечная память бота на базе SQLite (режим WAL + FULL synchronous):
-    - Сохраняет все сделки, критерии входа, паттерны и итоги навсегда.
-    - Хранит состояние защитной паузы и автопоиска (не сбрасывается при перезапуске на BotHost).
-    - Обучается на накопленной истории для расчёта реального винрейта связок.
-    """
+    """Вечная память бота на базе SQLite (режим WAL + FULL synchronous)."""
 
     def __init__(self, db_path: str = DB_FILE_PATH):
         self.db_path = db_path
@@ -150,7 +147,6 @@ class AIAnalyticsTracker:
             return row[0] if row else default
 
     def log_signal(self, signal_data: dict) -> int:
-        """Сохраняет новый открытый сигнал в вечную базу и возвращает его ID."""
         with self._get_conn() as conn:
             cursor = conn.execute(
                 """
@@ -175,7 +171,6 @@ class AIAnalyticsTracker:
             return cursor.lastrowid
 
     def close_signal(self, signal_id: int, exit_price: float) -> dict | None:
-        """Фиксирует результат закрытия сделки (ПЛЮС / МИНУС / ВОЗВРАТ) в базе."""
         with self._get_conn() as conn:
             row = conn.execute(
                 "SELECT asset, direction, entry_price, expiration_min, setup_type, pattern, score FROM signals WHERE id = ?",
@@ -215,7 +210,6 @@ class AIAnalyticsTracker:
             }
 
     def get_dynamic_winrate(self, setup_type: str, pattern: str, score: int) -> float:
-        """Рассчитывает проходимость с учётом всей накопленной памяти бота."""
         base_rates = {5: 84.5, 4: 78.0, 3: 71.5, 2: 64.0, 1: 56.0}
         base = base_rates.get(score, 70.0)
 
@@ -232,7 +226,6 @@ class AIAnalyticsTracker:
         return base
 
     def generate_ai_report(self) -> str:
-        """Формирует подробный AI-отчет по проходимости критериев и слабым местам."""
         with self._get_conn() as conn:
             rows = conn.execute(
                 "SELECT asset, setup_type, pattern, score, criteria_json, status FROM signals WHERE status IN ('WIN', 'LOSS')"
@@ -252,17 +245,12 @@ class AIAnalyticsTracker:
 
         setup_stats: dict[str, list[int]] = {}
         criteria_stats: dict[str, list[int]] = {}
-        asset_stats: dict[str, list[int]] = {}
 
         for asset, setup, pattern, score, crit_json, status in rows:
             is_win = 1 if status == "WIN" else 0
             setup_stats.setdefault(setup, [0, 0])
             setup_stats[setup][0] += is_win
             setup_stats[setup][1] += 1
-
-            asset_stats.setdefault(asset, [0, 0])
-            asset_stats[asset][0] += is_win
-            asset_stats[asset][1] += 1
 
             try:
                 criteria_dict = json.loads(crit_json)
@@ -313,7 +301,6 @@ class AIAnalyticsTracker:
         return "\n".join(report_lines)
 
     def create_clean_backup(self, backup_path: str) -> bool:
-        """Создаёт консистентную копию базы данных (с учётом WAL) для отправки в Telegram."""
         try:
             with self._get_conn() as src_conn:
                 src_conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
@@ -324,7 +311,6 @@ class AIAnalyticsTracker:
             return False
 
     def restore_from_backup(self, uploaded_path: str) -> tuple[bool, str]:
-        """Проверяет загруженный файл .db и безопасно заменяет текущую вечную память."""
         try:
             with sqlite3.connect(uploaded_path) as test_conn:
                 tables = {
@@ -350,11 +336,9 @@ class AIAnalyticsTracker:
 
 
 # ==============================================================================
-# 3. РИСК-МЕНЕДЖМЕНТ С ВЕЧНОЙ ПАМЯТЬЮ (НЕ СБРАСЫВАЕТСЯ ПРИ ПЕРЕЗАПУСКЕ)
+# 3. РИСК-МЕНЕДЖМЕНТ С ВЕЧНОЙ ПАМЯТЬЮ
 # ==============================================================================
 class RiskGuard:
-    """Защита депозита: хранит серию убытков и время паузы прямо в базе данных."""
-
     def __init__(self, db: AIAnalyticsTracker, max_consecutive_losses: int = 2, cooldown_minutes: int = 90):
         self.db = db
         self.max_consecutive_losses = max_consecutive_losses
@@ -389,10 +373,9 @@ class RiskGuard:
 
 
 # ==============================================================================
-# 4. УМНЫЙ AI-ДВИЖОК АНАЛИЗА ГРАФИКА (МУЛЬТИ-ФИБО M15/M5/M1 + ЗЕРКАЛЬНЫЕ УРОВНИ)
+# 4. УМНЫЙ AI-ДВИЖОК АНАЛИЗА ГРАФИКА (МУЛЬТИ-ФИБО M15/M5/M1 + MACD + ADX)
 # ==============================================================================
 def build_higher_timeframe(df_m1: pd.DataFrame, minutes: int) -> pd.DataFrame:
-    """Собирает свечи старшего таймфрейма (M5 или M15) из минутных свечей без лишних запросов к API."""
     if len(df_m1) < minutes * 15:
         return pd.DataFrame()
     trimmed = df_m1.iloc[: (len(df_m1) // minutes) * minutes].copy()
@@ -408,26 +391,23 @@ def build_higher_timeframe(df_m1: pd.DataFrame, minutes: int) -> pd.DataFrame:
 
 
 def calculate_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    """Расчёт полного набора технических индикаторов для AI-анализа."""
     df = df.copy()
     df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
     df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
     df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
 
-    # Bollinger Bands (20, 2.5)
     df["bb_mid"] = df["close"].rolling(window=20).mean()
     df["bb_std"] = df["close"].rolling(window=20).std()
     df["bb_upper"] = df["bb_mid"] + (df["bb_std"] * 2.5)
     df["bb_lower"] = df["bb_mid"] - (df["bb_std"] * 2.5)
 
-    # RSI (14)
     delta = df["close"].diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
     rs = gain / loss.replace(0, np.nan)
     df["rsi"] = 100 - (100 / (1 + rs))
 
-    # MACD (6, 13, 4)
+    # Ускоренный MACD (6, 13, 4) для M1
     ema_fast = df["close"].ewm(span=6, adjust=False).mean()
     ema_slow = df["close"].ewm(span=13, adjust=False).mean()
     df["macd"] = ema_fast - ema_slow
@@ -442,6 +422,22 @@ def calculate_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["atr"] = tr.rolling(window=14).mean()
     df["atr_ma"] = df["atr"].rolling(window=30).mean()
 
+    # ADX (14) +DI / -DI по сглаживанию Уайлдера (alpha = 1/14)
+    up_move = df["high"].diff()
+    down_move = -df["low"].diff()
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+
+    tr_smooth = tr.ewm(alpha=1 / 14, adjust=False).mean().replace(0, np.nan)
+    plus_di = 100 * (pd.Series(plus_dm, index=df.index).ewm(alpha=1 / 14, adjust=False).mean() / tr_smooth)
+    minus_di = 100 * (pd.Series(minus_dm, index=df.index).ewm(alpha=1 / 14, adjust=False).mean() / tr_smooth)
+    di_sum = (plus_di + minus_di).replace(0, np.nan)
+    dx = 100 * (np.abs(plus_di - minus_di) / di_sum)
+
+    df["plus_di"] = plus_di.fillna(0.0)
+    df["minus_di"] = minus_di.fillna(0.0)
+    df["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean().fillna(0.0)
+
     if "volume" in df.columns and df["volume"].std() > 0:
         df["has_vol"] = True
         df["vol_ma"] = df["volume"].rolling(window=20).mean()
@@ -454,7 +450,6 @@ def calculate_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def find_levels(df: pd.DataFrame, window: int = 10) -> tuple[list[float], list[float]]:
-    """Поиск свежих уровней поддержки и сопротивления (не более 1 касания в прошлом)."""
     supports, resistances = [], []
     tolerance = df["atr"].iloc[-2] * 0.25
 
@@ -474,9 +469,6 @@ def find_levels(df: pd.DataFrame, window: int = 10) -> tuple[list[float], list[f
 
 
 def is_fresh_mirror_retest(df: pd.DataFrame, level: float, direction: str, atr: float) -> bool:
-    """Проверяет, что уровень действительно был пробит недавно (в окне 3–14 свечей назад)
-    и сейчас происходит именно первый ретест зеркального уровня.
-    """
     if len(df) < 18:
         return False
 
@@ -492,10 +484,6 @@ def is_fresh_mirror_retest(df: pd.DataFrame, level: float, direction: str, atr: 
 
 
 def calculate_fibo_full_and_ext(df: pd.DataFrame, lookback: int = 35) -> dict:
-    """Натягивает полную сетку Фибоначчи:
-    - Классические уровни коррекции из закономерностей: 0.382, 0.500, 0.618
-    - Расширенная сетка Фибоначчи: 1.272, 1.618, 2.618
-    """
     if df.empty or len(df) < lookback + 2:
         return {}
 
@@ -528,7 +516,6 @@ def calculate_fibo_full_and_ext(df: pd.DataFrame, lookback: int = 35) -> dict:
 
 
 def get_multi_tf_fibo(df_m1: pd.DataFrame) -> dict[str, dict]:
-    """Строит полные сетки Фибоначчи (коррекция + расширения) на M15, M5 и M1."""
     df_m5 = build_higher_timeframe(df_m1, 5)
     df_m15 = build_higher_timeframe(df_m1, 15)
 
@@ -545,7 +532,6 @@ def match_fibo_zone(
     tolerance: float,
     level_keys: list[str] | None = None,
 ) -> tuple[str, float, str] | None:
-    """Проверяет касание/совпадение цены с уровнями Фибоначчи с приоритетом M15 -> M5 -> M1."""
     keys_to_check = level_keys or ["0.382", "0.500", "0.618", "1.272", "1.618", "2.618"]
     for tf_name in ["M15", "M5", "M1"]:
         fibo_data = multi_fibo.get(tf_name, {})
@@ -560,7 +546,6 @@ def match_fibo_zone(
 
 
 def check_divergence(df: pd.DataFrame, direction: str, lookback: int = 15) -> bool:
-    """Проверка дивергенции по RSI и MACD."""
     window = df.iloc[-lookback:-1]
     c2 = df.iloc[-2]
     prev_slice = window.iloc[:-3]
@@ -579,7 +564,6 @@ def check_divergence(df: pd.DataFrame, direction: str, lookback: int = 15) -> bo
 
 
 def detect_candle_pattern(df: pd.DataFrame) -> tuple[str | None, str | None]:
-    """Определяет свечной паттерн на закрытой свече (-2)."""
     c1, c2 = df.iloc[-3], df.iloc[-2]
     atr = c2["atr"]
     body1 = abs(c1["close"] - c1["open"])
@@ -619,8 +603,8 @@ def ai_smart_chart_analysis(
     analytics: AIAnalyticsTracker,
     risk_guard: RiskGuard | None = None,
     min_score: int = 3,
+    data_source_label: str = "",
 ) -> dict | None:
-    """УМНЫЙ AI-АНАЛИЗАТОР ГРАФИКА С ИСПРАВЛЕННЫМИ ЗАКОНОМЕРНОСТЯМИ И МУЛЬТИ-ФИБО."""
     if risk_guard:
         ok, _ = risk_guard.can_trade()
         if not ok:
@@ -629,6 +613,7 @@ def ai_smart_chart_analysis(
     if len(df) < 75:
         return None
 
+    df = df.iloc[-260:].copy()
     df = calculate_indicators(df)
     c3, c2 = df.iloc[-3], df.iloc[-2]
     atr = c2["atr"]
@@ -735,7 +720,7 @@ def ai_smart_chart_analysis(
                     break
 
     # ==========================================================================
-    # ЗАКОНОМЕРСТЬ 2: ЗЕРКАЛЬНЫЙ УРОВЕНЬ (с проверкой свежего пробоя is_fresh_mirror_retest)
+    # ЗАКОНОМЕРСТЬ 2: ЗЕРКАЛЬНЫЙ УРОВЕНЬ
     # ==========================================================================
     if not setup_type and pat_dir == "CALL" and c2["close"] > c2["ema50"]:
         for res in resistances:
@@ -764,11 +749,11 @@ def ai_smart_chart_analysis(
                         criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
                         fibo_note = f" Уровень точно совпадает с сеткой Фибо {fibo_hit[2]} ({fibo_hit[1]:.5f})."
 
-                    if c2["ema50"] > c2["ema200"]:
+                    if c2["ema50"] > c2["ema200"] or (c2["adx"] >= 22 and c2["plus_di"] > c2["minus_di"]):
                         score = min(5, score + 1)
 
                     ai_description = (
-                        f"В условиях восходящего тренда (выше EMA 50) цена выполнила первый ретест сверху "
+                        f"В условиях восходящего тренда (выше EMA 50, ADX {c2['adx']:.1f}) цена выполнила первый ретест сверху "
                         f"свежепробитого сопротивления {res:.5f}, ставшего поддержкой.{fibo_note} "
                         f"Откат прошёл на затухающем импульсе, после чего сформировался паттерн "
                         f"«{pattern_name}» и разворот гистограммы MACD вверх."
@@ -802,11 +787,11 @@ def ai_smart_chart_analysis(
                         criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
                         fibo_note = f" Точка отбоя усилена сеткой Фибо {fibo_hit[2]} ({fibo_hit[1]:.5f})."
 
-                    if c2["ema50"] < c2["ema200"]:
+                    if c2["ema50"] < c2["ema200"] or (c2["adx"] >= 22 and c2["minus_di"] > c2["plus_di"]):
                         score = min(5, score + 1)
 
                     ai_description = (
-                        f"На нисходящем тренде (ниже EMA 50) цена выполнила первый ретест снизу "
+                        f"На нисходящем тренде (ниже EMA 50, ADX {c2['adx']:.1f}) цена выполнила первый ретест снизу "
                         f"свежепробитой поддержки {sup:.5f} (зеркальный уровень).{fibo_note} Покупатели "
                         f"не смогли вернуть цену выше, закрылся паттерн «{pattern_name}»."
                     )
@@ -856,12 +841,12 @@ def ai_smart_chart_analysis(
                         if found_target:
                             break
 
-                    if c2["ema20"] > c2["ema50"] > c2["ema200"]:
+                    if c2["ema20"] > c2["ema50"] > c2["ema200"] or (c2["adx"] >= 25 and c2["plus_di"] > c2["minus_di"]):
                         score = 5
                         criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
 
                     ai_description = (
-                        f"Зафиксирован истинный импульсный пробой сопротивления {res:.5f}. "
+                        f"Зафиксирован истинный импульсный пробой сопротивления {res:.5f} (ADX {c2['adx']:.1f}). "
                         f"Свеча открылась под уровнем и уверенно закрылась выше него полнотелым "
                         f"импульсом без верхней тени торможения, на повышенном объёме и без "
                         f"критической перекупленности RSI ({c2['rsi']:.1f}).{ext_target_note}"
@@ -909,12 +894,12 @@ def ai_smart_chart_analysis(
                         if found_target:
                             break
 
-                    if c2["ema20"] < c2["ema50"] < c2["ema200"]:
+                    if c2["ema20"] < c2["ema50"] < c2["ema200"] or (c2["adx"] >= 25 and c2["minus_di"] > c2["plus_di"]):
                         score = 5
                         criteria_flags["Фибо (коррекция + расширение) или Дивергенция"] = True
 
                     ai_description = (
-                        f"Зафиксирован истинный пробой поддержки {sup:.5f} вниз. Крупная медвежья "
+                        f"Зафиксирован истинный пробой поддержки {sup:.5f} вниз (ADX {c2['adx']:.1f}). Крупная медвежья "
                         f"свеча уверенно закрепилась под уровнем на растущем импульсе (RSI {c2['rsi']:.1f}), "
                         f"отсутствует нижняя тень откупа.{ext_target_note}"
                     )
@@ -932,11 +917,11 @@ def ai_smart_chart_analysis(
         "entry_price": float(c2["close"]),
         "active_level": float(active_level),
         "fibo_hit": fibo_hit,
-        "multi_fibo": multi_fibo,
         "setup": setup_type,
         "pattern": pattern_name,
         "score": score,
         "win_rate": win_rate,
+        "source_label": data_source_label,
         "ai_description": ai_description,
         "criteria_flags": criteria_flags,
         "df_slice": df.iloc[-45:].copy(),
@@ -944,12 +929,9 @@ def ai_smart_chart_analysis(
 
 
 # ==============================================================================
-# 5. ГЕНЕРАТОР ГРАФИКА С ТОЧКОЙ ВХОДА, УРОВНЯМИ И ФИБОНАЧЧИ (MATPLOTLIB)
+# 5. ГЕНЕРАТОР ГРАФИКА С ПАНЕЛЯМИ ЦЕНЫ, MACD (6,13,4) И ADX (14)
 # ==============================================================================
 def render_signal_chart(signal: dict) -> bytes:
-    """Строит тёмный свечной график последних 45 свечей с уровнем, EMA 50,
-    полосами Боллинджера, линией Фибо (коррекция или расширение) и стрелкой точки входа.
-    """
     df = signal["df_slice"].reset_index(drop=True)
     entry_price = signal["entry_price"]
     level_price = signal["active_level"]
@@ -957,10 +939,19 @@ def render_signal_chart(signal: dict) -> bytes:
     fibo_hit = signal.get("fibo_hit")
 
     plt.style.use("dark_background")
-    fig, ax = plt.subplots(figsize=(10, 5.2), dpi=130)
+    fig, (ax, ax_macd, ax_adx) = plt.subplots(
+        3,
+        1,
+        figsize=(10.0, 7.6),
+        dpi=115,
+        sharex=True,
+        gridspec_kw={"height_ratios": [3.4, 1.3, 1.3], "hspace": 0.14},
+    )
     fig.patch.set_facecolor("#0f172a")
-    ax.set_facecolor("#0f172a")
+    for axis in (ax, ax_macd, ax_adx):
+        axis.set_facecolor("#0f172a")
 
+    # --- ПАНЕЛЬ 1: СВЕЧНОЙ ГРАФИК, УРОВНИ, ФИБО И ТОЧКА ВХОДА ---
     for idx, row in df.iterrows():
         color = "#22c55e" if row["close"] >= row["open"] else "#ef4444"
         ax.plot([idx, idx], [row["low"], row["high"]], color=color, linewidth=1.1, zorder=2)
@@ -1008,7 +999,7 @@ def render_signal_chart(signal: dict) -> bytes:
         [entry_x + 0.6],
         [entry_price],
         color=entry_color,
-        s=180,
+        s=170,
         marker=marker,
         edgecolors="white",
         linewidths=1.2,
@@ -1029,154 +1020,249 @@ def render_signal_chart(signal: dict) -> bytes:
     stars = "⭐" * signal["score"]
     ax.set_title(
         f"{signal['asset']} | {signal['setup']} | Оценка: {signal['score']}/5 {stars}",
-        fontsize=12,
+        fontsize=11.5,
         fontweight="bold",
         color="white",
-        pad=12,
+        pad=10,
     )
     ax.grid(True, linestyle=":", alpha=0.2, color="#64748b")
-    ax.legend(loc="upper left", frameon=True, facecolor="#1e293b", edgecolor="#334155", fontsize=8.5)
-    plt.tight_layout()
+    ax.legend(loc="upper left", frameon=True, facecolor="#1e293b", edgecolor="#334155", fontsize=8.0)
+
+    # --- ПАНЕЛЬ 2: MACD (6, 13, 4) ---
+    hist_colors = ["#22c55e" if v >= 0 else "#ef4444" for v in df["macd_hist"]]
+    ax_macd.bar(df.index, df["macd_hist"], width=0.6, color=hist_colors, alpha=0.75, label="Hist")
+    ax_macd.plot(df.index, df["macd"], color="#38bdf8", linewidth=1.25, label="MACD (6,13)")
+    ax_macd.plot(df.index, df["macd_signal"], color="#f59e0b", linewidth=1.1, label="Signal (4)")
+    ax_macd.axhline(0, color="#64748b", linestyle=":", linewidth=0.8)
+    ax_macd.axvline(entry_x + 0.6, color=entry_color, linestyle=":", linewidth=1.0, alpha=0.7)
+    ax_macd.set_ylabel("MACD", fontsize=8.5, color="#cbd5e1")
+    ax_macd.grid(True, linestyle=":", alpha=0.2, color="#64748b")
+    ax_macd.legend(loc="upper left", frameon=True, facecolor="#1e293b", edgecolor="#334155", fontsize=7.5, ncol=3)
+
+    # --- ПАНЕЛЬ 3: ADX (14) +DI / -DI ---
+    last_adx = float(df["adx"].iloc[-2])
+    ax_adx.plot(df.index, df["adx"], color="#e2e8f0", linewidth=1.5, label=f"ADX ({last_adx:.1f})")
+    ax_adx.plot(df.index, df["plus_di"], color="#22c55e", linewidth=1.05, alpha=0.85, label="+DI")
+    ax_adx.plot(df.index, df["minus_di"], color="#ef4444", linewidth=1.05, alpha=0.85, label="-DI")
+    ax_adx.axhline(25, color="#f59e0b", linestyle="--", linewidth=0.9, alpha=0.75, label="Тренд 25")
+    ax_adx.axvline(entry_x + 0.6, color=entry_color, linestyle=":", linewidth=1.0, alpha=0.7)
+    ax_adx.set_ylabel("ADX (14)", fontsize=8.5, color="#cbd5e1")
+    ax_adx.set_ylim(0, max(55, float(df[["adx", "plus_di", "minus_di"]].max().max()) + 5))
+    ax_adx.grid(True, linestyle=":", alpha=0.2, color="#64748b")
+    ax_adx.legend(loc="upper left", frameon=True, facecolor="#1e293b", edgecolor="#334155", fontsize=7.5, ncol=4)
+
+    fig.subplots_adjust(left=0.08, right=0.96, top=0.93, bottom=0.06, hspace=0.14)
 
     buf = io.BytesIO()
     plt.savefig(buf, format="png")
-    plt.close(fig)
+    plt.close("all")
+    gc.collect()
     buf.seek(0)
     return buf.read()
 
 
 # ==============================================================================
-# 6. ЗАГРУЗЧИК КОТИРОВОК: BINANCE (КРИПТА) + ПАКЕТНЫЙ YAHOO (ФОРЕКС/МЕТАЛЛЫ)
+# 6. ПРЯМЫЕ БЕЗЛИМИТНЫЕ ПОСТАВЩИКИ КОТИРОВОК (БЕЗ YAHOO FINANCE И БЕЗ API-КЛЮЧЕЙ)
+#    - Криптовалюты: Binance Spot -> резерв Bybit V5 -> резерв OKX V5
+#    - Форекс и металлы: Dukascopy Bank SA (прямой тиковый фид -> сборка 1m свечей)
 # ==============================================================================
-_CRYPTO_CACHE: dict[str, tuple[float, pd.DataFrame]] = {}
-_CRYPTO_TTL_SEC = 4.0
-
-_YAHOO_BATCH_CACHE: dict[str, pd.DataFrame] = {}
-_YAHOO_BATCH_TS: float = 0.0
-_YAHOO_BATCH_TTL_SEC = 12.0
+_CANDLE_CACHE: dict[str, tuple[float, pd.DataFrame, str]] = {}
+_CRYPTO_CACHE_TTL = 4.0
+_FOREX_CACHE_TTL = 18.0
 
 
-def _download_binance_klines_sync(symbol: str, limit: int = 360) -> pd.DataFrame:
-    """Загружает живые 1-минутные свечи с реальными объёмами напрямую с публичного API Binance."""
-    url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval=1m&limit={limit}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=6) as resp:
-        raw_data = json.loads(resp.read().decode("utf-8"))
-
-    if not raw_data:
-        return pd.DataFrame()
-
-    rows = [
-        {
-            "open": float(k[1]),
-            "high": float(k[2]),
-            "low": float(k[3]),
-            "close": float(k[4]),
-            "volume": float(k[5]),
-        }
-        for k in raw_data
-    ]
-    return pd.DataFrame(rows)
-
-
-def _download_yahoo_batch_sync(assets: list[str]) -> dict[str, pd.DataFrame]:
-    """Загружает все 29 валютных пар и металлов ОДНИМ пакетным запросом к Yahoo Finance."""
-    ticker_to_asset = {to_yahoo_ticker(a): a for a in assets}
-    tickers_str = " ".join(ticker_to_asset.keys())
-
-    raw = yf.download(
-        tickers=tickers_str,
-        period="2d",
-        interval="1m",
-        group_by="ticker",
-        progress=False,
-        auto_adjust=True,
-        threads=True,
+def _http_get_bytes(url: str, timeout: float = 4.5) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
     )
-    result: dict[str, pd.DataFrame] = {}
-    if raw is None or raw.empty:
-        return result
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
 
-    for ticker, asset_name in ticker_to_asset.items():
-        try:
-            if isinstance(raw.columns, pd.MultiIndex):
-                if ticker not in raw.columns.get_level_values(0):
-                    continue
-                sub = raw[ticker].copy()
-            else:
-                sub = raw.copy()
 
-            sub = sub.rename(
-                columns={
-                    "Open": "open",
-                    "High": "high",
-                    "Low": "low",
-                    "Close": "close",
-                    "Volume": "volume",
-                }
+def _fetch_crypto_candles_sync(asset: str, limit: int = 280) -> tuple[pd.DataFrame, str]:
+    """Загружает 1-минутные свечи криптовалют: Binance -> Bybit -> OKX."""
+    symbol = to_exchange_symbol(asset)
+
+    # 1. Основной источник: Binance Spot Public API
+    try:
+        url = f"https://api.binance.com/api/v3/klines?symbol={symbol}&interval=1m&limit={limit}"
+        raw = json.loads(_http_get_bytes(url, timeout=3.5).decode("utf-8"))
+        if raw and isinstance(raw, list):
+            df = pd.DataFrame(
+                [
+                    {
+                        "open": float(k[1]),
+                        "high": float(k[2]),
+                        "low": float(k[3]),
+                        "close": float(k[4]),
+                        "volume": float(k[5]),
+                    }
+                    for k in raw
+                ]
             )
-            if not all(c in sub.columns for c in ["open", "high", "low", "close"]):
-                continue
-            if "volume" not in sub.columns:
-                sub["volume"] = 1.0
-            sub = sub[["open", "high", "low", "close", "volume"]].dropna()
-            if not sub.empty:
-                result[asset_name] = sub.reset_index(drop=True)
-        except Exception:
+            return df, "Binance Spot (1m)"
+    except Exception:
+        pass
+
+    # 2. Резервный источник: Bybit V5 Public Market API (без ключа)
+    try:
+        url = f"https://api.bybit.com/v5/market/kline?category=spot&symbol={symbol}&interval=1&limit={limit}"
+        payload = json.loads(_http_get_bytes(url, timeout=3.5).decode("utf-8"))
+        klist = payload.get("result", {}).get("list", [])
+        if klist:
+            klist = list(reversed(klist))
+            df = pd.DataFrame(
+                [
+                    {
+                        "open": float(k[1]),
+                        "high": float(k[2]),
+                        "low": float(k[3]),
+                        "close": float(k[4]),
+                        "volume": float(k[5]),
+                    }
+                    for k in klist
+                ]
+            )
+            return df, "Bybit Spot (1m)"
+    except Exception:
+        pass
+
+    # 3. Третий резерв: OKX Public Market API (без ключа)
+    try:
+        inst_id = to_okx_inst_id(asset)
+        url = f"https://www.okx.com/api/v5/market/candles?instId={inst_id}&bar=1m&limit={min(limit, 300)}"
+        payload = json.loads(_http_get_bytes(url, timeout=3.5).decode("utf-8"))
+        klist = payload.get("data", [])
+        if klist:
+            klist = list(reversed(klist))
+            df = pd.DataFrame(
+                [
+                    {
+                        "open": float(k[1]),
+                        "high": float(k[2]),
+                        "low": float(k[3]),
+                        "close": float(k[4]),
+                        "volume": float(k[5]),
+                    }
+                    for k in klist
+                ]
+            )
+            return df, "OKX Spot (1m)"
+    except Exception:
+        pass
+
+    return pd.DataFrame(), ""
+
+
+def _fetch_dukascopy_hour_ticks(symbol: str, dt_hour: datetime, divisor: float) -> list[tuple[int, float, float]]:
+    """Скачивает и распаковывает 1 часовой бинарный файл тиков (.bi5) с серверов Dukascopy Bank SA."""
+    month_0 = dt_hour.month - 1
+    url = (
+        f"https://datafeed.dukascopy.com/datafeed/{symbol}/"
+        f"{dt_hour.year}/{month_0:02d}/{dt_hour.day:02d}/{dt_hour.hour:02d}h_ticks.bi5"
+    )
+    try:
+        compressed = _http_get_bytes(url, timeout=4.0)
+        if not compressed:
+            return []
+        raw_bytes = lzma.decompress(compressed)
+        record_size = 20
+        count = len(raw_bytes) // record_size
+        base_ms = int(dt_hour.replace(minute=0, second=0, microsecond=0, tzinfo=timezone.utc).timestamp() * 1000)
+
+        ticks = []
+        for i in range(count):
+            offset = i * record_size
+            ms_offset, ask_int, bid_int, ask_vol, bid_vol = struct.unpack(
+                ">IIIff", raw_bytes[offset : offset + record_size]
+            )
+            mid_price = ((ask_int + bid_int) / 2.0) / divisor
+            vol = float(ask_vol + bid_vol)
+            ticks.append((base_ms + ms_offset, mid_price, vol))
+        return ticks
+    except Exception:
+        return []
+
+
+def _fetch_forex_dukascopy_sync(asset: str, bars_needed: int = 260) -> tuple[pd.DataFrame, str]:
+    """Собирает чистые 1-минутные свечи (OHLCV) для Форекса и металлов из тикового потока Dukascopy Bank SA."""
+    symbol = to_dukascopy_symbol(asset)
+    divisor = get_dukascopy_point_divisor(asset)
+    now_utc = datetime.now(timezone.utc)
+
+    all_ticks: list[tuple[int, float, float]] = []
+    for hours_back in range(6, -1, -1):
+        target_dt = now_utc - timedelta(hours=hours_back)
+        if target_dt.weekday() == 5 or (target_dt.weekday() == 6 and target_dt.hour < 21):
             continue
+        hour_ticks = _fetch_dukascopy_hour_ticks(symbol, target_dt, divisor)
+        if hour_ticks:
+            all_ticks.extend(hour_ticks)
 
-    return result
+    if len(all_ticks) < 100:
+        return pd.DataFrame(), ""
+
+    tick_df = pd.DataFrame(all_ticks, columns=["ts_ms", "price", "volume"])
+    tick_df["minute_bucket"] = tick_df["ts_ms"] // 60000
+
+    candles = tick_df.groupby("minute_bucket").agg(
+        open=("price", "first"),
+        high=("price", "max"),
+        low=("price", "min"),
+        close=("price", "last"),
+        volume=("volume", "sum"),
+    )
+    candles = candles.iloc[-bars_needed:].reset_index(drop=True)
+    return candles, "Dukascopy Bank (1m)"
 
 
-async def refresh_yahoo_batch_if_needed() -> None:
-    """Обновляет кэш всех валютных пар и металлов одним пакетным запросом."""
-    global _YAHOO_BATCH_CACHE, _YAHOO_BATCH_TS
+async def fetch_market_candles(asset: str) -> tuple[pd.DataFrame, str]:
+    """Универсальный безлимитный загрузчик котировок (без Yahoo Finance)."""
     now_ts = time.monotonic()
-    if (now_ts - _YAHOO_BATCH_TS) < _YAHOO_BATCH_TTL_SEC and _YAHOO_BATCH_CACHE:
-        return
+    is_crypto = is_crypto_asset(asset)
+    ttl = _CRYPTO_CACHE_TTL if is_crypto else _FOREX_CACHE_TTL
 
-    batch_data = await asyncio.to_thread(_download_yahoo_batch_sync, FOREX_METALS_LIST)
-    if batch_data:
-        _YAHOO_BATCH_CACHE = batch_data
-        _YAHOO_BATCH_TS = now_ts
+    cached = _CANDLE_CACHE.get(asset)
+    if cached and (now_ts - cached[0]) < ttl:
+        return cached[1], cached[2]
 
+    try:
+        if is_crypto:
+            df, src = await asyncio.wait_for(
+                asyncio.to_thread(_fetch_crypto_candles_sync, asset, 280),
+                timeout=5.0,
+            )
+        else:
+            df, src = await asyncio.wait_for(
+                asyncio.to_thread(_fetch_forex_dukascopy_sync, asset, 260),
+                timeout=7.0,
+            )
 
-async def fetch_market_candles(asset: str) -> pd.DataFrame:
-    """Универсальный загрузчик котировок."""
-    if is_crypto_asset(asset):
-        now_ts = time.monotonic()
-        cached = _CRYPTO_CACHE.get(asset)
-        if cached and (now_ts - cached[0]) < _CRYPTO_TTL_SEC:
-            return cached[1]
-        symbol = to_binance_symbol(asset)
-        df = await asyncio.to_thread(_download_binance_klines_sync, symbol, 360)
         if not df.empty:
-            _CRYPTO_CACHE[asset] = (now_ts, df)
-        return df
+            _CANDLE_CACHE[asset] = (time.monotonic(), df, src)
+            return df, src
+    except Exception:
+        pass
 
-    await refresh_yahoo_batch_if_needed()
-    return _YAHOO_BATCH_CACHE.get(asset, pd.DataFrame())
+    if cached:
+        return cached[1], cached[2]
+    return pd.DataFrame(), ""
 
 
 # ==============================================================================
-# 7. УСТОЙЧИВАЯ СЕССИЯ TELEGRAM (ПРИНУДИТЕЛЬНЫЙ IPV4 + ПРОКСИ + ТАЙМАУТЫ)
+# 7. УСТОЙЧИВАЯ СЕССИЯ TELEGRAM И УПРАВЛЕНИЕ БОТОМ
 # ==============================================================================
 class ResilientTelegramSession(AiohttpSession):
-    """Усиленная HTTP-сессия для BotHost:
-    - Принудительно использует IPv4 (устраняет Connection reset by peer на IPv6-шлюзах).
-    - Отключает зависшие keep-alive соединения (force_close=True).
-    - Поддерживает HTTP/SOCKS5 прокси через переменную окружения TELEGRAM_PROXY.
-    """
-
     def __init__(self, proxy: str | None = None, timeout: float = 45.0):
         super().__init__(proxy=proxy, timeout=timeout)
 
     async def create_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
             connector = aiohttp.TCPConnector(
-                family=socket.AF_INET,  # Только стабильный IPv4
-                force_close=True,       # Не переиспользовать оборванные сокеты
-                ssl=False,              # Устойчивость при нестабильном SSL-шлюзе хостинга
+                family=socket.AF_INET,
+                force_close=True,
+                ssl=False,
             )
             client_timeout = aiohttp.ClientTimeout(total=self.timeout, connect=20.0)
             self._session = aiohttp.ClientSession(
@@ -1200,6 +1286,7 @@ risk_guard = RiskGuard(db=analytics_db, max_consecutive_losses=2, cooldown_minut
 AUTO_SCAN_ACTIVE = analytics_db.get_state("auto_scan_active", "0") == "1"
 RECENT_SENT_SIGNALS: dict[str, float] = {}
 SIGNAL_DEDUP_COOLDOWN_SEC = 180.0
+_GLOBAL_SCAN_LOCK = asyncio.Lock()
 
 
 def get_main_keyboard() -> ReplyKeyboardMarkup:
@@ -1219,10 +1306,11 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
 
 
 def format_signal_card(signal: dict, signal_id: int, result_block: str = "") -> str:
-    """Формирует текст карточки сигнала (при открытии и после закрытия)."""
     dir_emoji = "🟢 ВВЕРХ (CALL)" if signal["direction"] == "CALL" else "🔴 ВНИЗ (PUT)"
     stars = "⭐" * signal["score"] + "☆" * (5 - signal["score"])
-    source_label = "Binance Spot (1m)" if is_crypto_asset(signal["asset"]) else "Yahoo Finance (1m)"
+    source_label = signal.get("source_label") or (
+        "Binance Spot (1m)" if is_crypto_asset(signal["asset"]) else "Dukascopy Bank (1m)"
+    )
     fibo_hit = signal.get("fibo_hit")
     fibo_line = (
         f"📐 **Фибо-уровень:** {fibo_hit[2]} (`{fibo_hit[1]:.5f}`)\n"
@@ -1254,11 +1342,10 @@ def format_signal_card(signal: dict, signal_id: int, result_block: str = "") -> 
 async def track_and_close_card(
     chat_id: int, message_id: int, signal: dict, signal_id: int
 ) -> None:
-    """Ждёт завершения экспирации, сверяет цену закрытия, обновляет карточку и шлёт бэкап."""
     await asyncio.sleep(signal["expiration_min"] * 60)
 
     try:
-        df_after = await fetch_market_candles(signal["asset"])
+        df_after, _ = await fetch_market_candles(signal["asset"])
         if not df_after.empty:
             exit_price = float(df_after.iloc[-1]["close"])
         else:
@@ -1314,53 +1401,58 @@ async def track_and_close_card(
 
 
 async def run_market_scan(ignore_dedup: bool = False) -> dict | None:
-    """Сканирует все 44 пары (Binance для крипты + пакетный Yahoo для Форекса) и возвращает лучший сигнал."""
-    await refresh_yahoo_batch_if_needed()
-    semaphore = asyncio.Semaphore(8)
-    now_ts = time.monotonic()
+    """Сканирует все 44 пары через Binance/Bybit/OKX и Dukascopy без лимитов и зависаний."""
+    async with _GLOBAL_SCAN_LOCK:
+        semaphore = asyncio.Semaphore(10)
+        now_ts = time.monotonic()
 
-    async def scan_single_asset(asset_name: str) -> dict | None:
-        async with semaphore:
-            try:
-                df = await fetch_market_candles(asset_name)
-                if df.empty or len(df) < 75:
-                    return None
-                sig = ai_smart_chart_analysis(
-                    asset_name, df, analytics_db, risk_guard=risk_guard, min_score=3
-                )
-                if not sig:
-                    return None
-
-                if not ignore_dedup:
-                    dedup_key = f"{sig['asset']}_{sig['direction']}_{sig['setup']}"
-                    last_sent = RECENT_SENT_SIGNALS.get(dedup_key, 0.0)
-                    if (now_ts - last_sent) < SIGNAL_DEDUP_COOLDOWN_SEC:
+        async def scan_single_asset(asset_name: str) -> dict | None:
+            async with semaphore:
+                try:
+                    df, src_label = await fetch_market_candles(asset_name)
+                    if df.empty or len(df) < 75:
                         return None
-                return sig
-            except Exception:
-                return None
+                    sig = ai_smart_chart_analysis(
+                        asset_name,
+                        df,
+                        analytics_db,
+                        risk_guard=risk_guard,
+                        min_score=3,
+                        data_source_label=src_label,
+                    )
+                    if not sig:
+                        return None
 
-    results = await asyncio.gather(*(scan_single_asset(a) for a in ALL_ASSETS))
-    best_signal = None
-    for sig in results:
-        if sig:
-            if not best_signal or (sig["score"], sig["win_rate"]) > (
-                best_signal["score"],
-                best_signal["win_rate"],
-            ):
-                best_signal = sig
+                    if not ignore_dedup:
+                        dedup_key = f"{sig['asset']}_{sig['direction']}_{sig['setup']}"
+                        last_sent = RECENT_SENT_SIGNALS.get(dedup_key, 0.0)
+                        if (now_ts - last_sent) < SIGNAL_DEDUP_COOLDOWN_SEC:
+                            return None
+                    return sig
+                except Exception:
+                    return None
 
-    if best_signal:
-        dedup_key = f"{best_signal['asset']}_{best_signal['direction']}_{best_signal['setup']}"
-        RECENT_SENT_SIGNALS[dedup_key] = now_ts
+        results = await asyncio.gather(*(scan_single_asset(a) for a in ALL_ASSETS))
+        best_signal = None
+        for sig in results:
+            if sig:
+                if not best_signal or (sig["score"], sig["win_rate"]) > (
+                    best_signal["score"],
+                    best_signal["win_rate"],
+                ):
+                    best_signal = sig
 
-    return best_signal
+        if best_signal:
+            dedup_key = f"{best_signal['asset']}_{best_signal['direction']}_{best_signal['setup']}"
+            RECENT_SENT_SIGNALS[dedup_key] = now_ts
+
+        gc.collect()
+        return best_signal
 
 
 async def dispatch_signal_card(chat_id: int, signal: dict, source_tag: str = "") -> None:
-    """Регистрирует сигнал, отправляет карточку с графиком и запускает трекер закрытия."""
     signal_id = analytics_db.log_signal(signal)
-    chart_bytes = render_signal_chart(signal)
+    chart_bytes = await asyncio.to_thread(render_signal_chart, signal)
     caption = format_signal_card(signal, signal_id)
     if source_tag:
         caption = f"{source_tag}\n" + caption
@@ -1378,10 +1470,9 @@ async def dispatch_signal_card(chat_id: int, signal: dict, source_tag: str = "")
 
 
 async def auto_scanner_loop() -> None:
-    """Фоновый цикл автообновления поиска ситуации каждые 5 секунд."""
     while True:
         try:
-            if AUTO_SCAN_ACTIVE:
+            if AUTO_SCAN_ACTIVE and not _GLOBAL_SCAN_LOCK.locked():
                 can_trade, _ = risk_guard.can_trade()
                 if can_trade:
                     best_signal = await run_market_scan(ignore_dedup=False)
@@ -1405,12 +1496,11 @@ async def cmd_start(message: types.Message) -> None:
 
     status_txt = "🟢 ВКЛЮЧЕН" if AUTO_SCAN_ACTIVE else "⚪ ВЫКЛЮЧЕН"
     await message.answer(
-        "🤖 **AI-Анализатор (Binance + Yahoo Finance) с вечной памятью подключен!**\n\n"
+        "🤖 **AI-Анализатор (Binance + Bybit/OKX + Dukascopy Bank) запущен!**\n\n"
         f"• Автопоиск ситуации каждые 5 сек: **{status_txt}**\n"
-        "• Криптовалюты (15 пар): живые свечи с **Binance API** с реальными объёмами.\n"
-        "• Форекс и металлы (29 пар): пакетная загрузка через **Yahoo Finance**.\n"
-        "• Сетка Фибоначчи: **M15, M5 и M1** (коррекция **0.382 / 0.500 / 0.618** + расширения **1.272 / 1.618 / 2.618**).\n"
-        "• Для восстановления памяти просто отправьте файл `ai_eternal_memory.db` в этот чат.\n\n"
+        "• Криптовалюты (15 пар): прямой поток с **Binance Spot** (резерв **Bybit / OKX**).\n"
+        "• Форекс и металлы (29 пар, включая GBP/AUD и золото): прямой тиковый фид **Dukascopy Bank SA** без Yahoo Finance и без лимитов.\n"
+        "• Индикаторы на графике: **EMA 50**, **Bollinger Bands**, **Фибоначчи (M15/M5/M1)**, **MACD (6, 13, 4)** и **ADX (14)**.\n\n"
         "Используйте **«▶️ Старт автопоиска (5 сек)»** или **«🔍 Найти сигнал»**.",
         reply_markup=get_main_keyboard(),
         parse_mode="Markdown",
@@ -1428,7 +1518,7 @@ async def handle_toggle_autoscan(message: types.Message) -> None:
         analytics_db.set_state("auto_scan_active", "1")
         await message.answer(
             "🟢 **Автопоиск запущен!**\n"
-            "Бот сканирует криптовалюты через **Binance** и валютные пары через **Yahoo Finance** каждые **5 секунд** по таймфреймам M1, M5 и M15.",
+            "Бот сканирует криптовалюты через **Binance/Bybit/OKX** и Форекс/металлы через **Dukascopy Bank** каждые **5 секунд** по таймфреймам M1, M5 и M15.",
             reply_markup=get_main_keyboard(),
             parse_mode="Markdown",
         )
@@ -1454,7 +1544,7 @@ async def handle_find_signal(message: types.Message) -> None:
         return
 
     wait_msg = await message.answer(
-        "⏳ **AI сканирует рынок (Binance + Yahoo Finance, M1 / M5 / M15, 44 пары)...**",
+        "⏳ **AI сканирует рынок (Binance/Bybit + Dukascopy Bank, M1 / M5 / M15, 44 пары)...**",
         parse_mode="Markdown",
     )
 
@@ -1515,7 +1605,6 @@ async def handle_restore_instruction(message: types.Message) -> None:
 
 @dp.message(F.document)
 async def handle_uploaded_db_file(message: types.Message) -> None:
-    """Принимает файл .db в чате Telegram и восстанавливает вечную память."""
     global AUTO_SCAN_ACTIVE
     if message.from_user and message.from_user.id != ADMIN_CHAT_ID:
         return
@@ -1553,10 +1642,10 @@ async def handle_assets_list(message: types.Message) -> None:
         return
     text = (
         f"📋 **Подключенные активы ({len(ALL_ASSETS)} шт.):**\n\n"
-        f"₿ **Криптовалюты (Binance Spot):** {', '.join(TRADING_ASSETS['CRYPTO'])}\n\n"
-        f"💱 **Основные валюты (Yahoo Batch):** {', '.join(TRADING_ASSETS['FOREX_MAJORS'])}\n\n"
-        f"🔄 **Кросс-курсы (Yahoo Batch):** {', '.join(TRADING_ASSETS['FOREX_CROSSES'])}\n\n"
-        f"🥇 **Металлы (Yahoo Batch):** {', '.join(TRADING_ASSETS['METALS'])}"
+        f"₿ **Криптовалюты (Binance / Bybit / OKX):** {', '.join(TRADING_ASSETS['CRYPTO'])}\n\n"
+        f"💱 **Основные валюты (Dukascopy Bank):** {', '.join(TRADING_ASSETS['FOREX_MAJORS'])}\n\n"
+        f"🔄 **Кросс-курсы (Dukascopy Bank):** {', '.join(TRADING_ASSETS['FOREX_CROSSES'])}\n\n"
+        f"🥇 **Металлы (Dukascopy Bank):** {', '.join(TRADING_ASSETS['METALS'])}"
     )
     await message.answer(text, parse_mode="Markdown")
 
@@ -1564,7 +1653,6 @@ async def handle_assets_list(message: types.Message) -> None:
 async def main() -> None:
     asyncio.create_task(auto_scanner_loop())
 
-    # Бесконечный цикл устойчивого подключения с автоперезапуском при сетевых сбоях хостинга
     while True:
         try:
             print("[BOT] Попытка подключения к Telegram API...")
