@@ -4,9 +4,11 @@ import io
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import time
 import urllib.request
+import aiohttp
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -18,6 +20,7 @@ import matplotlib.pyplot as plt
 
 # Библиотеки для Telegram-бота (aiogram 3.x)
 from aiogram import Bot, Dispatcher, F, types
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import CommandStart
 from aiogram.types import (
     BufferedInputFile,
@@ -27,11 +30,14 @@ from aiogram.types import (
 )
 
 # ==============================================================================
-# 0. НАСТРОЙКИ БОТА И ДОСТУПА (ПОДДЕРЖКА ПЕРЕМЕННЫХ ОКРУЖЕНИЯ BOTHOST)
+# 0. НАСТРОЙКИ БОТА, ДОСТУПА И СЕТЕВОГО ПОДКЛЮЧЕНИЯ (BOTHOST)
 # ==============================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9235436467:AAF7wlraGs3rKn4sqK_zlLBoxBzwtV9crKQ")
 ADMIN_CHAT_ID = int(os.getenv("ADMIN_CHAT_ID", "6139378752"))
 DB_FILE_PATH = os.getenv("DB_FILE_PATH", "ai_eternal_memory.db")
+# Опциональный прокси (если хостинг блокирует прямой доступ к api.telegram.org):
+# Пример: http://user:pass@ip:port или socks5://user:pass@ip:port
+TELEGRAM_PROXY = os.getenv("TELEGRAM_PROXY", "").strip()
 AUTO_SCAN_INTERVAL_SEC = 5  # Интервал автообновления поиска ситуации (5 секунд)
 
 # ==============================================================================
@@ -383,7 +389,7 @@ class RiskGuard:
 
 
 # ==============================================================================
-# 4. УМНЫЙ AI-ДВИЖОК АНАЛИЗА ГРАФИКА (ИСПРАВЛЕНЫ ЗЕРКАЛЬНЫЕ УРОВНИ И ФИБО 1.272–2.618)
+# 4. УМНЫЙ AI-ДВИЖОК АНАЛИЗА ГРАФИКА (МУЛЬТИ-ФИБО M15/M5/M1 + ЗЕРКАЛЬНЫЕ УРОВНИ)
 # ==============================================================================
 def build_higher_timeframe(df_m1: pd.DataFrame, minutes: int) -> pd.DataFrame:
     """Собирает свечи старшего таймфрейма (M5 или M15) из минутных свечей без лишних запросов к API."""
@@ -468,28 +474,25 @@ def find_levels(df: pd.DataFrame, window: int = 10) -> tuple[list[float], list[f
 
 
 def is_fresh_mirror_retest(df: pd.DataFrame, level: float, direction: str, atr: float) -> bool:
-    """ИСПРАВЛЕНИЕ ОШИБКИ №1:
-    Проверяет, что уровень действительно был пробит недавно (в окне 3–14 свечей назад)
-    и сейчас происходит именно ПЕРВЫЙ ретест зеркального уровня, а не касание старой линии.
+    """Проверяет, что уровень действительно был пробит недавно (в окне 3–14 свечей назад)
+    и сейчас происходит именно первый ретест зеркального уровня.
     """
     if len(df) < 18:
         return False
 
     lookback_slice = df.iloc[-15:-3]
     if direction == "CALL":
-        # Бывшее сопротивление стало поддержкой: недавно цена закрывалась ниже уровня, затем пробила вверх
         was_below = (lookback_slice["close"] < level - atr * 0.1).any()
         broke_above = (lookback_slice["close"] > level + atr * 0.15).any()
         return bool(was_below and broke_above)
     else:
-        # Бывшая поддержка стала сопротивлением: недавно цена закрывалась выше уровня, затем пробила вниз
         was_above = (lookback_slice["close"] > level + atr * 0.1).any()
         broke_below = (lookback_slice["close"] < level - atr * 0.15).any()
         return bool(was_above and broke_below)
 
 
 def calculate_fibo_full_and_ext(df: pd.DataFrame, lookback: int = 35) -> dict:
-    """Натягивает полную сетку Фибоначчи по последнему импульсу на указанном таймфрейме:
+    """Натягивает полную сетку Фибоначчи:
     - Классические уровни коррекции из закономерностей: 0.382, 0.500, 0.618
     - Расширенная сетка Фибоначчи: 1.272, 1.618, 2.618
     """
@@ -810,7 +813,7 @@ def ai_smart_chart_analysis(
                     break
 
     # ==========================================================================
-    # ЗАКОНОМЕРСТЬ 3: ИСТИННЫЙ ПРОБОЙ (ИСПРАВЛЕНИЕ ОШИБКИ №2: блокируем только на 1.618 и 2.618)
+    # ЗАКОНОМЕРСТЬ 3: ИСТИННЫЙ ПРОБОЙ
     # ==========================================================================
     if not setup_type:
         for res in resistances:
@@ -824,8 +827,6 @@ def ai_smart_chart_analysis(
             ):
                 vol_confirm = (c2["volume"] > c2["vol_ma"] * 1.2) if has_vol else (body2 > abs(c3["close"] - c3["open"]) * 1.3)
                 if vol_confirm:
-                    # Блокируем вход ТОЛЬКО если цена уже достигла финальных расширений 1.618 или 2.618
-                    # Промежуточный уровень 1.272 при сильном импульсе проходится по пути к 1.618
                     hard_ext_hit = match_fibo_zone(
                         c2["close"], multi_fibo, tolerance * 1.2, level_keys=["1.618", "2.618"]
                     )
@@ -1045,14 +1046,14 @@ def render_signal_chart(signal: dict) -> bytes:
 
 
 # ==============================================================================
-# 6. ИСПРАВЛЕНИЕ ОШИБКИ №3: ПРЯМЫЕ КОТИРОВКИ BINANCE (КРИПТА) + ПАКЕТНЫЙ YAHOO (ФОРЕКС)
+# 6. ЗАГРУЗЧИК КОТИРОВОК: BINANCE (КРИПТА) + ПАКЕТНЫЙ YAHOO (ФОРЕКС/МЕТАЛЛЫ)
 # ==============================================================================
 _CRYPTO_CACHE: dict[str, tuple[float, pd.DataFrame]] = {}
 _CRYPTO_TTL_SEC = 4.0
 
 _YAHOO_BATCH_CACHE: dict[str, pd.DataFrame] = {}
 _YAHOO_BATCH_TS: float = 0.0
-_YAHOO_BATCH_TTL_SEC = 12.0  # Пакетный запрос всех 28 форекс/металл пар 1 раз в 12 сек без риска бана 429
+_YAHOO_BATCH_TTL_SEC = 12.0
 
 
 def _download_binance_klines_sync(symbol: str, limit: int = 360) -> pd.DataFrame:
@@ -1079,7 +1080,7 @@ def _download_binance_klines_sync(symbol: str, limit: int = 360) -> pd.DataFrame
 
 
 def _download_yahoo_batch_sync(assets: list[str]) -> dict[str, pd.DataFrame]:
-    """Загружает все 28 валютных пар и металлов ОДНИМ пакетным запросом к Yahoo Finance."""
+    """Загружает все 29 валютных пар и металлов ОДНИМ пакетным запросом к Yahoo Finance."""
     ticker_to_asset = {to_yahoo_ticker(a): a for a in assets}
     tickers_str = " ".join(ticker_to_asset.keys())
 
@@ -1141,10 +1142,7 @@ async def refresh_yahoo_batch_if_needed() -> None:
 
 
 async def fetch_market_candles(asset: str) -> pd.DataFrame:
-    """Универсальный загрузчик:
-    - Криптовалюты (15 пар) -> мгновенно с Binance API (без задержек, с реальным объёмом)
-    - Форекс и металлы (29 пар) -> из пакетного кэша Yahoo Finance
-    """
+    """Универсальный загрузчик котировок."""
     if is_crypto_asset(asset):
         now_ts = time.monotonic()
         cached = _CRYPTO_CACHE.get(asset)
@@ -1161,9 +1159,39 @@ async def fetch_market_candles(asset: str) -> pd.DataFrame:
 
 
 # ==============================================================================
-# 7. TELEGRAM-БОТ С АВТОПОИСКОМ КАЖДЫЕ 5 СЕК., ВЕЧНОЙ ПАМЯТЬЮ И ВОССТАНОВЛЕНИЕМ
+# 7. УСТОЙЧИВАЯ СЕССИЯ TELEGRAM (ПРИНУДИТЕЛЬНЫЙ IPV4 + ПРОКСИ + ТАЙМАУТЫ)
 # ==============================================================================
-bot = Bot(token=BOT_TOKEN)
+class ResilientTelegramSession(AiohttpSession):
+    """Усиленная HTTP-сессия для BotHost:
+    - Принудительно использует IPv4 (устраняет Connection reset by peer на IPv6-шлюзах).
+    - Отключает зависшие keep-alive соединения (force_close=True).
+    - Поддерживает HTTP/SOCKS5 прокси через переменную окружения TELEGRAM_PROXY.
+    """
+
+    def __init__(self, proxy: str | None = None, timeout: float = 45.0):
+        super().__init__(proxy=proxy, timeout=timeout)
+
+    async def create_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            connector = aiohttp.TCPConnector(
+                family=socket.AF_INET,  # Только стабильный IPv4
+                force_close=True,       # Не переиспользовать оборванные сокеты
+                ssl=False,              # Устойчивость при нестабильном SSL-шлюзе хостинга
+            )
+            client_timeout = aiohttp.ClientTimeout(total=self.timeout, connect=20.0)
+            self._session = aiohttp.ClientSession(
+                connector=connector,
+                timeout=client_timeout,
+                json_serialize=self.json_dumps,
+            )
+        return self._session
+
+
+telegram_session = ResilientTelegramSession(
+    proxy=TELEGRAM_PROXY if TELEGRAM_PROXY else None,
+    timeout=45.0,
+)
+bot = Bot(token=BOT_TOKEN, session=telegram_session)
 dp = Dispatcher()
 
 analytics_db = AIAnalyticsTracker(db_path=DB_FILE_PATH)
@@ -1259,12 +1287,15 @@ async def track_and_close_card(
         res_text = f"⚪ **РЕЗУЛЬТАТ СДЕЛКИ: ВОЗВРАТ**\n🏁 Цена закрытия: `{exit_price:.5f}`"
 
     updated_caption = format_signal_card(signal, signal_id, result_block=res_text)
-    await bot.edit_message_caption(
-        chat_id=chat_id,
-        message_id=message_id,
-        caption=updated_caption,
-        parse_mode="Markdown",
-    )
+    try:
+        await bot.edit_message_caption(
+            chat_id=chat_id,
+            message_id=message_id,
+            caption=updated_caption,
+            parse_mode="Markdown",
+        )
+    except Exception:
+        pass
 
     tmp_backup = f"{DB_FILE_PATH}.backup.tmp"
     if analytics_db.create_clean_backup(tmp_backup):
@@ -1374,12 +1405,12 @@ async def cmd_start(message: types.Message) -> None:
 
     status_txt = "🟢 ВКЛЮЧЕН" if AUTO_SCAN_ACTIVE else "⚪ ВЫКЛЮЧЕН"
     await message.answer(
-        "🤖 **AI-Анализатор (Binance + Yahoo Finance) с вечной памятью запущен.**\n\n"
+        "🤖 **AI-Анализатор (Binance + Yahoo Finance) с вечной памятью подключен!**\n\n"
         f"• Автопоиск ситуации каждые 5 сек: **{status_txt}**\n"
         "• Криптовалюты (15 пар): живые свечи с **Binance API** с реальными объёмами.\n"
-        "• Форекс и металлы (29 пар): пакетная загрузка через **Yahoo Finance** без риска блокировки.\n"
+        "• Форекс и металлы (29 пар): пакетная загрузка через **Yahoo Finance**.\n"
         "• Сетка Фибоначчи: **M15, M5 и M1** (коррекция **0.382 / 0.500 / 0.618** + расширения **1.272 / 1.618 / 2.618**).\n"
-        "• Для восстановления памяти после перезапуска просто отправьте файл `ai_eternal_memory.db` в этот чат.\n\n"
+        "• Для восстановления памяти просто отправьте файл `ai_eternal_memory.db` в этот чат.\n\n"
         "Используйте **«▶️ Старт автопоиска (5 сек)»** или **«🔍 Найти сигнал»**.",
         reply_markup=get_main_keyboard(),
         parse_mode="Markdown",
@@ -1428,7 +1459,10 @@ async def handle_find_signal(message: types.Message) -> None:
     )
 
     best_signal = await run_market_scan(ignore_dedup=True)
-    await wait_msg.delete()
+    try:
+        await wait_msg.delete()
+    except Exception:
+        pass
 
     if not best_signal:
         await message.answer(
@@ -1529,7 +1563,17 @@ async def handle_assets_list(message: types.Message) -> None:
 
 async def main() -> None:
     asyncio.create_task(auto_scanner_loop())
-    await dp.start_polling(bot)
+
+    # Бесконечный цикл устойчивого подключения с автоперезапуском при сетевых сбоях хостинга
+    while True:
+        try:
+            print("[BOT] Попытка подключения к Telegram API...")
+            await bot.delete_webhook(drop_pending_updates=True)
+            print("[BOT] Успешно подключен! Ожидание команд...")
+            await dp.start_polling(bot, polling_timeout=25)
+        except Exception as exc:
+            print(f"[BOT] Сетевой сбой подключения ({exc}). Повтор через 5 секунд...")
+            await asyncio.sleep(5)
 
 
 if __name__ == "__main__":
