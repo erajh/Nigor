@@ -1,9 +1,6 @@
-pyTelegramBotAPI
-yfinance
-pandas
-numpy
-scipy
-scikit-learn
-matplotlib
-requests
+aiogram>=3.4.0
+pandas>=2.1.0
+numpy>=1.26.0
+yfinance>=0.2.40
+matplotlib>=3.8.0
 
